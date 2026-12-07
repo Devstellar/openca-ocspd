@@ -215,8 +215,10 @@ int check_crl(PKI_X509_CRL  * x_crl,
 	
 	// Some debugging info
 	PKI_log_debug("Got the public key from the CA cert [Scheme: %s, Key Size: %d]",
-		     PKI_SCHEME_ID_get_parsed(PKI_X509_KEYPAIR_get_scheme(k)),
-		     PKI_X509_KEYPAIR_get_size(k));
+		PKI_SCHEME_ID_get_parsed(PKI_X509_KEYPAIR_VALUE_get_scheme(
+			X509_PUBKEY_get0((X509_PUBKEY *)k->value))),
+		PKI_X509_KEYPAIR_VALUE_get_size(
+			X509_PUBKEY_get0((X509_PUBKEY *)k->value)));
 
 	// Gets the parsed SubjectName of the CA Cert
 	if ((x_subj = PKI_X509_CERT_get_parsed(x_cacert, PKI_X509_DATA_SUBJECT)) == NULL) 
