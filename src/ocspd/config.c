@@ -71,7 +71,7 @@ OCSPD_CONFIG * OCSPD_load_config(char *configfile)
 	h->crl_reload_expired = 1;
 	h->crl_check_validity = 600;
 
-	/* Copy the config filename so that it could be re-loaded on SIGHUP */
+	/* Keep the configuration filename for diagnostics. */
 	h->cnf_filename = strdup( configfile );
 
 	/* Initialize the COND variables and MUTEXES */
@@ -172,7 +172,7 @@ OCSPD_CONFIG * OCSPD_load_config(char *configfile)
 		PKI_Free(tmp_s);
 	}
 
-	/* CRL validity check timeout */
+	/* Interval between checks for CRLs that need reloading. */
 	if((tmp_s = PKI_CONFIG_get_value( cnf, 
 			"/serverConfig/general/crlCheckValidity")) != NULL )
 	{
@@ -180,7 +180,7 @@ OCSPD_CONFIG * OCSPD_load_config(char *configfile)
 		if ( h->crl_check_validity <= 0 )
 		{
 			h->crl_check_validity = 0;
-			PKI_log(PKI_LOG_INFO, "CRL check validity disabled");
+			PKI_log(PKI_LOG_INFO, "Periodic CRL availability checks disabled");
 		}
 
 		PKI_Free(tmp_s);
@@ -667,72 +667,9 @@ int OCSPD_build_ca_list ( OCSPD_CONFIG *handler,
 			tmp_s = NULL; // Safety
 		}
 
-		// Loads the CRL from the parsed URL
-		// Failure loading the CRL might not be a fatal error,
-		// we let the OCSP continue since the loading error
-		// might be temporary
-		if (PKI_OK != OCSPD_load_crl(ca, handler)) {
-
-			// Error Output
-			PKI_log_err("Can not load CRL [CA: %s]", ca->ca_id);
-
-			// Free Memory
-			CA_LIST_ENTRY_free ( ca );
-
-			// Continue
-			continue;
-
-      // TODO: Provide options to set SSL configuration for
-      // outgoing connections
-      /*
-      if (ca->crl_url->ssl == 1) {
-
-        int idx = 0;
-          // Index
-
-        PKI_SSL * ssl = NULL;
-          // PKI_SSL structure for creds
-
-        PKI_X509_CERT_STACK *sk = NULL;
-          // Stack of Trused Certificates
-
-        // Allocates the PKI_CRED structure
-        if ((ca->creds = PKI_CRED_new()) == NULL) {
-          PKI_ERROR(PKI_ERR_MEMORY_ALLOC, NULL);
-          return -1;
-        }
-
-        // Allocates the PKI_SSL structure
-        if ((ssl = PKI_SSL_new(NULL)) == NULL) {
-          PKI_ERROR(PKI_ERR_MEMORY_ALLOC, NULL);
-
-          CA_LIST_ENTRY_free(ca);
-          continue;
-        }
-
-        if ((sk = PKI_X509_CERT_STACK_get(trusted_certs, NULL, NULL)) == 0) {
-          PKI_log_err("Can't load Trusted Certs from %s", trusted_certs);
-        }
-
-                          if (PKI_SSL_set_trusted(ssl, sk) != PKI_OK) {
-          PKI_log_err("Can't set the Trusted Certs for TLS connections.");
-        }
-
-        // Set the verify options for TLS
-        PKI_SSL_set_verify(ssl, PKI_SSL_VERIFY_NONE);
-
-        // Sets the Cipher
-        PKI_SSL_set_cipher(ssl, );
-
-        // Sets the SSL flags
-        PKI_SSL_set_flags(ssl, );
-
-        // Set the SSL object for the credentials
-        PKI_CRED_set_ssl(ca->creds, ssl);
-
-      }
-      */
-		}
+		/* Keep the issuer registered so a later reload can supply its CRL. */
+		if (ocspd_load_ca_crl(ca, handler) != PKI_OK)
+			PKI_log_err("No verified CRL available at startup [CA: %s]", ca->ca_id);
 
 		// If the Server has a Token to be used with this CA, let's
 		// load it
@@ -843,95 +780,6 @@ int OCSPD_build_ca_list ( OCSPD_CONFIG *handler,
 }
 
 
-int OCSPD_load_crl ( CA_LIST_ENTRY *ca, OCSPD_CONFIG *conf ) {
-
-	int ret = 0;
-
-	// Input Checks
-	if (!ca) return PKI_ERR;
-
-	// Checks we have a good URL to process
-	if (!ca->crl_url) {
-		PKI_log_err ("Can not load CRL because its URL is empty [CA: %s]",
-			ca->ca_id );
-		return PKI_ERR;
-	}
-
-	// Free any existing CRLs
-	if (ca->crl) PKI_X509_CRL_free(ca->crl);
-
-	// Load the new CRL
-	if (( ca->crl = PKI_X509_CRL_get_url(ca->crl_url, 
-					     PKI_DATA_FORMAT_UNKNOWN, NULL, NULL )) == NULL) {
-
-		// Error, can not get the CRL from the URL
-		PKI_log_err("Failed loading CRL for [CA: %s, URL: %s]",
-				ca->ca_id, ca->crl_url->url_s );
-
-		// Failed
-		return PKI_ERR;
-	} else {
-		
-		// Some debugging Information
-		PKI_log_debug("CRL loaded successfully [URL: %s]", ca->crl_url->url_s);
-	}
-
-	// Let's check the CRL against the CA certificate
-	if( (ret = check_crl(ca->crl, ca->ca_cert, conf)) < 1 ) {
-
-		// Error, the check for the CRL failed
-		PKI_log_err( "CRL/CA check error [CA: %s, Code: %d ]",
-						ca->ca_id, ret );
-
-		// Failed
-		return PKI_ERR;
-
-	} else {
-
-		// Some debugging Information
-		PKI_log_debug("CRL Signature verified successfully [URL: %s]",
-			ca->crl_url->url_s);
-	}
-
-	// Now we copy the lastUpdate and nextUpdate fields
-	ca->lastUpdate = PKI_TIME_dup(
-		PKI_X509_CRL_get_data (ca->crl, 
-			PKI_X509_DATA_LASTUPDATE));
-
-	ca->nextUpdate = PKI_TIME_dup (
-		PKI_X509_CRL_get_data (ca->crl,
-			PKI_X509_DATA_NEXTUPDATE ));
-
-	if ((ca->crl_status = check_crl_validity(ca, conf)) == CRL_OK) {
-		// Some debugging info
-		PKI_log(PKI_LOG_INFO, "CRL Validity check PASSED [CA: %s]", 
-				ca->ca_id);
-	} else {
-		// Error, can not verify the CRL validity
-		PKI_log_err ( "CRL Validity check FAILED [CA: %s, Code: %d]", ca->ca_id, 
-						ca->crl_status );
-	}
-
-	// Let's get the CRLs entries, if any
-	if (ocspd_build_crl_entries_list(ca, ca->crl) == NULL) { 
-
-		// Info, reports the fact that there are no entries in the CRL
-		PKI_log(PKI_LOG_ALWAYS, "CRL has 0 (Zero) Entries [CA: %s]", ca->ca_id );
-	} else {
-
-		// Info, reports the number of entries in the CRL
-		PKI_log(PKI_LOG_ALWAYS, "CRL has %d  Entries [CA: %s]",
-                                ca->entries_num, ca->ca_id);
-	}
-
-	// Some Info
-	PKI_log(PKI_LOG_ALWAYS, "CRL loaded and activated successfully [CA: %s]",
-			ca->ca_id );
-
-	// Success
-	return PKI_OK;
-}
-
 int ocspd_reload_all_ca ( OCSPD_CONFIG *conf ) {
 
 	int i=0;
@@ -978,55 +826,6 @@ int ocspd_reload_all_ca ( OCSPD_CONFIG *conf ) {
 	return 1;
 }
 
-STACK_OF(X509_REVOKED) *ocspd_build_crl_entries_list(CA_LIST_ENTRY *ca, 
-	                                                 PKI_X509_CRL *crl) {
-
-	long rev_num = 0;
-
-	STACK_OF(X509_REVOKED) *ret = NULL;
-	PKI_X509_CRL_VALUE *crl_val = NULL;
-
-	// Input Checks
-	if (!ca || !crl || !crl->value) {
-		// Input Error
-		PKI_ERROR(PKI_ERR_PARAM_NULL, NULL);
-		// Error
-		return NULL;
-	}
-
-	// Gets the reference to the internal CRL value
-	crl_val = crl->value;
-
-	// Gets the reference to the revoked stack
-	ret = X509_CRL_get_REVOKED(crl_val);
-
-	// Gets the number of revoked entries in the CRL
-	rev_num = sk_X509_REVOKED_num(ret);
-
-	// Some debugging info
-	PKI_log_debug("CRL Entries are %ld [CA: %s]", 
-		(rev_num > 0 ? rev_num : 0), ca->ca_id );
-
-	// Saves the returned reference in the CA Entry
-	ca->entries_num = (unsigned long) rev_num;
-	ca->crl_list = ret;
-
-	// Checks that we have entries if the number of
-	// X509_REVOKED is non-negative
-	if ((rev_num > -1) && (ca->crl_list == NULL)) {
-		// Some internal memory error
-		PKI_ERROR(PKI_ERR_MEMORY_ALLOC, NULL);
-		// Error
-		return NULL;
-	}
-
-	// Sorts the X509_REVOKED list (faster lookup)
-	sk_X509_REVOKED_sort(ca->crl_list);
-
-	// All Done
-	return ca->crl_list;
-}
-
 /* --------------------------- CA_LIST_ENTRY ------------------------- */
 
 CA_LIST_ENTRY * CA_LIST_ENTRY_new ( void ) {
@@ -1049,13 +848,8 @@ CA_LIST_ENTRY * CA_LIST_ENTRY_new ( void ) {
 	ca->ca_cert    = NULL;
 	ca->crl_url    = NULL;
 	ca->crl_list   = NULL;
-	ca->nextUpdate = NULL;
-	ca->lastUpdate = NULL;
 	ca->token_name = NULL;
 	ca->token      = NULL;
-
-	// Initial Value
-	ca->crl_status = PKI_OK;
 
 	// Return the newly allocate structure
 	return ca;
@@ -1083,8 +877,6 @@ void CA_LIST_ENTRY_free ( CA_LIST_ENTRY *ca ) {
 
 	// Free CRL and Revocation Data
 	if (ca->crl) PKI_X509_CRL_free(ca->crl);
-	if (ca->nextUpdate) PKI_TIME_free(ca->nextUpdate);
-	if (ca->lastUpdate) PKI_TIME_free(ca->lastUpdate);
 
 	// Free the main structure
 	PKI_Free ( ca );

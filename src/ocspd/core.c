@@ -14,7 +14,6 @@
 #include "threads.h"
 #include "crl.h"
 
-extern void auto_crl_check( int );
 extern OCSPD_CONFIG *ocspd_conf;
 
 /* Local Functions */
@@ -30,7 +29,6 @@ int start_threaded_server ( OCSPD_CONFIG * ocspd_conf )
 	struct sockaddr_in cliaddr;
 	socklen_t cliaddrlen;
 
-	struct sigaction sa;
 
 	// Just print a nice log message when exits
 	atexit(close_server);
@@ -171,6 +169,8 @@ int start_threaded_server ( OCSPD_CONFIG * ocspd_conf )
 		exit(79);
 	}
 
+	if (ocspd_start_crl_maintenance(ocspd_conf) != PKI_OK) exit(1);
+
 	// Creates the Threads
 	for (i = 0; i < ocspd_conf->nthreads; i++)
 	{
@@ -181,24 +181,9 @@ int start_threaded_server ( OCSPD_CONFIG * ocspd_conf )
 		}
 	}
 
-	// Register the alarm handler
-	set_alrm_handler();
-
 	// Just print a nice log message when killed
 	signal(SIGTERM, handle_sigterm );
 	signal(SIGABRT, handle_sigabrt );
-
-	// Setting the SIGHUP in order to reload the CRLs
-	// sa.sa_handler = auto_crl_check;
-	sa.sa_handler = force_crl_reload;
-	sigemptyset(&sa.sa_mask);
-	sa.sa_flags = SA_RESTART;
-
-	if (sigaction(SIGHUP, &sa, NULL) == -1)
-	{
-		PKI_log_err("Error during setting sig_handler");
-		exit(1);
-	}
 
 	cliaddrlen = sizeof( cliaddr );
 	for ( ; ; ) 
@@ -249,53 +234,6 @@ int start_threaded_server ( OCSPD_CONFIG * ocspd_conf )
 	}
 
 	return(0);
-}
-
-int set_alrm_handler( void ) {
-
-	/* Now on the parent process we setup the auto_checking
-	   functions */
-	struct sigaction sa;
-
-	if( ocspd_conf->crl_auto_reload ||
-			ocspd_conf->crl_check_validity ) {
-
-		int auto_rel, val_check;
-
-		/* Help variable, for readability reasons */
-		auto_rel = ocspd_conf->crl_auto_reload;
-		val_check = ocspd_conf->crl_check_validity;
-
-		/* This returns the min of the two values if it
-		   is not 0, otherwise return the other */
-		ocspd_conf->alarm_decrement = 
-			(( auto_rel > val_check ) ? 
-				(val_check ? val_check : auto_rel) : 
-					(auto_rel ? auto_rel : val_check ));
-
-		sa.sa_handler = auto_crl_check;
-		sigemptyset(&sa.sa_mask);
-		sa.sa_flags = SA_RESTART;
-
-		if (sigaction(SIGALRM, &sa, NULL) == -1) {
-			PKI_log_err("Error handling the death processes");
-			exit(1);
-		}
-
-	 	/* signal( SIGALRM, auto_crl_check ); */
-	 	alarm ( (unsigned int) ocspd_conf->alarm_decrement );
-	} else {
-		signal( SIGALRM, SIG_IGN);
-	}
-
-	return 1;
-}
-
-void handle_sighup ( int i ) {
-
-	PKI_log( PKI_LOG_WARNING, "SIGHUP::Reloading CRLs, Master!");
-	ocspd_reload_crls( ocspd_conf );
-	return;
 }
 
 void handle_sigterm ( int i ) {
