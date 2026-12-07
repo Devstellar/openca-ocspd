@@ -372,8 +372,6 @@ infodir = @infodir@
 install_sh = @install_sh@
 libdir = @libdir@
 libexecdir = @libexecdir@
-libpki_config = @libpki_config@
-libpki_prefix = @libpki_prefix@
 localedir = @localedir@
 localstatedir = @localstatedir@
 mandir = @mandir@
@@ -386,10 +384,8 @@ oldincludedir = @oldincludedir@
 #-------- user and group for installation: --------
 openca_prefix = @openca_prefix@
 pdfdir = @pdfdir@
-pkicflags = @pkicflags@
-pkildlibs = @pkildlibs@
-pkipath = @pkipath@
-pkiprefix = @pkiprefix@
+dependency_cflags = @dependency_cflags@
+dependency_libs = @dependency_libs@
 prefix = @prefix@
 program_transform_name = @program_transform_name@
 psdir = @psdir@
@@ -879,7 +875,10 @@ distcleancheck: distclean
 	  || { echo "ERROR: files left in build directory after distclean:" ; \
 	       $(distcleancheck_listfiles) ; \
 	       exit 1; } >&2
-check-am: all-am
+check-am: all-am check-local
+
+check-local:
+	python3 "$(srcdir)/test/native-integration.py" "$(abs_builddir)/src/ocspd/ocspd"
 check: check-recursive
 all-am: Makefile $(SCRIPTS) $(DATA)
 installdirs: installdirs-recursive
@@ -991,7 +990,7 @@ uninstall-am: uninstall-binSCRIPTS uninstall-pkgconfigDATA
 .MAKE: $(am__recursive_targets) install-am install-strip
 
 .PHONY: $(am__recursive_targets) CTAGS GTAGS TAGS all all-am \
-	am--refresh check check-am clean clean-cscope clean-generic \
+	am--refresh check check-am check-local clean clean-cscope clean-generic \
 	clean-libtool cscope cscopelist-am ctags ctags-am dist \
 	dist-all dist-bzip2 dist-gzip dist-lzip dist-shar dist-tarZ \
 	dist-xz dist-zip distcheck distclean distclean-generic \

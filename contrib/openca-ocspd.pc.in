@@ -7,5 +7,4 @@ modules=1
 Name: openca-ocspd
 Version: @VERSION@
 Description: OpenCA OCSP Server
-Libs: -L${libdir} @pkildlibs@
-Cflags: @pkicflags@
+Requires: openssl >= 3.0, libcurl >= 7.81

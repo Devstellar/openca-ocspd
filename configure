@@ -651,12 +651,10 @@ group
 user
 INSTALL_BUILDER
 DESTDIR
-pkipath
-pkicflags
-pkildlibs
-pkiprefix
-libpki_config
-libpki_prefix
+dependency_cflags
+dependency_libs
+PKG_CONFIG
+PKG_CONFIG_PATH
 my_cflags
 EXTRA_CFLAGS
 extra_checks
@@ -824,7 +822,6 @@ with_gnu_ld
 with_sysroot
 enable_libtool_lock
 enable_extra_checks
-with_libpki_prefix
 with_ocspd_user
 with_ocspd_group
 enable_semaphores
@@ -840,7 +837,9 @@ CFLAGS
 LDFLAGS
 LIBS
 CPPFLAGS
-CPP'
+CPP
+PKG_CONFIG
+PKG_CONFIG_PATH'
 
 
 # Initialize some variables set by options.
@@ -1489,7 +1488,6 @@ Optional Packages:
   --with-gnu-ld           assume the C compiler uses GNU ld [default=no]
   --with-sysroot=DIR Search for dependent libraries within DIR
                         (or the compiler's sysroot if not specified).
-  --with-libpki-prefix=DIR          libpki prefix directory
   --with-ocspd-user=ARG              user to run processes as ocspd
   --with-ocspd-group=ARG             group to run processes as daemon
   --with-openca-prefix=ARG    OpenCA install prefix (PREFIX/OpenCA)
@@ -1503,6 +1501,9 @@ Some influential environment variables:
   CPPFLAGS    (Objective) C/C++ preprocessor flags, e.g. -I<include dir> if
               you have headers in a nonstandard directory <include dir>
   CPP         C preprocessor
+  PKG_CONFIG  path to pkg-config
+  PKG_CONFIG_PATH
+              additional pkg-config search paths
 
 Use these variables to override the choices made by `configure' or to help
 it to find libraries and programs with nonstandard names/locations.
@@ -13041,95 +13042,16 @@ my_cflags=$EXTRA_CFLAGS
 
 
 
-# Check whether --with-libpki-prefix was given.
-if test "${with_libpki_prefix+set}" = set; then :
-  withval=$with_libpki_prefix;  libpki_prefix=$withval
-else
-   libpki_prefix=
+: "${PKG_CONFIG:=pkg-config}"
+{ $as_echo "$as_me:${as_lineno-$LINENO}: checking for OpenSSL and libcurl" >&5
+$as_echo_n "checking for OpenSSL and libcurl... " >&6; }
+if ! "$PKG_CONFIG" --print-errors --exists 'openssl >= 3.0' 'libcurl >= 7.81'; then
+	as_fn_error $? "OpenSSL >= 3.0 and libcurl >= 7.81 development files are required" "$LINENO" 5
 fi
-
-
-
-
-{ $as_echo "$as_me:${as_lineno-$LINENO}: result: with libpki-prefix     : $libpki_prefix " >&5
-$as_echo "with libpki-prefix     : $libpki_prefix " >&6; }
-
-if [ "x$libpki_prefix" != x ]; then
-        libpki_path=$libpki_prefix/lib
-        libpki_config="${libpki_prefix}/bin/libpki-config"
-else
-        # Extract the first word of "libpki-config", so it can be a program name with args.
-set dummy libpki-config; ac_word=$2
-{ $as_echo "$as_me:${as_lineno-$LINENO}: checking for $ac_word" >&5
-$as_echo_n "checking for $ac_word... " >&6; }
-if ${ac_cv_path_libpki_config+:} false; then :
-  $as_echo_n "(cached) " >&6
-else
-  case $libpki_config in
-  [\\/]* | ?:[\\/]*)
-  ac_cv_path_libpki_config="$libpki_config" # Let the user override the test with a path.
-  ;;
-  *)
-  as_save_IFS=$IFS; IFS=$PATH_SEPARATOR
-as_dummy="${prefix}/bin:$PATH:/bin:/usr/bin:/usr/local/bin:/usr/local/libpki/bin:/opt/csw/bin:/opt/csw/libpki/bin"
-for as_dir in $as_dummy
-do
-  IFS=$as_save_IFS
-  test -z "$as_dir" && as_dir=.
-    for ac_exec_ext in '' $ac_executable_extensions; do
-  if as_fn_executable_p "$as_dir/$ac_word$ac_exec_ext"; then
-    ac_cv_path_libpki_config="$as_dir/$ac_word$ac_exec_ext"
-    $as_echo "$as_me:${as_lineno-$LINENO}: found $as_dir/$ac_word$ac_exec_ext" >&5
-    break 2
-  fi
-done
-  done
-IFS=$as_save_IFS
-
-  test -z "$ac_cv_path_libpki_config" && ac_cv_path_libpki_config="libpki-config"
-  ;;
-esac
-fi
-libpki_config=$ac_cv_path_libpki_config
-if test -n "$libpki_config"; then
-  { $as_echo "$as_me:${as_lineno-$LINENO}: result: $libpki_config" >&5
-$as_echo "$libpki_config" >&6; }
-else
-  { $as_echo "$as_me:${as_lineno-$LINENO}: result: no" >&5
-$as_echo "no" >&6; }
-fi
-
-
-
-fi
-
-if ! [ -x "$libpki_config" ] ; then
-        as_fn_error $? "**** ERROR: Can not find libpki-config ($libpki_config)
-command!" "$LINENO" 5
-fi
-
-pkiprefix=`${libpki_config} --prefix`
-pkipath="${libpki_prefix}/lib"
-# libpki_cflags="-I`${libpki_config} --prefix`/include "
-pkicflags="`${libpki_config} --cflags` -I`${libpki_config} --prefix`/include"
-# pkildlibs="-L`${libpki_config} --prefix`/lib -lpki"
-pkildlibs="`${libpki_config} --libs`"
-pkiversion=`${libpki_config} --version`
-pkiversion_num=`echo $pkiversion | sed "s|\.||g"`
-
-pkirequired="0.8.8"
-pkirequired_num=`echo $pkirequired | sed "s|\.||g"`
-
-if [ $pkiversion_num -lt $pkirequired_num ] ; then
-	as_fn_error $? "**** ERROR: Min LibPKI supported ver. $pkirequired (found $pkiversion)" "$LINENO" 5;
-fi
-
-
-
-
-
-
-
+dependency_cflags=$("$PKG_CONFIG" --cflags 'openssl >= 3.0' 'libcurl >= 7.81')
+dependency_libs=$("$PKG_CONFIG" --libs 'openssl >= 3.0' 'libcurl >= 7.81')
+{ $as_echo "$as_me:${as_lineno-$LINENO}: result: yes" >&5
+$as_echo "yes" >&6; }
 
 builder_path=$default_path:$HOME/installbuilder/bin:$HOME/installbuilder-5.4.10/bin:$HOME/installbuilder/bin/Builder.app/Contents/MacOS/
 
@@ -15759,8 +15681,8 @@ Configuration for $PACKAGE_NAME $VERSION :
  Host System Type .....: $host
  Install path .........: $prefix
  Preprocessor .........: $CC $CPPFLAGS
- Compiler .............: $CC $CFLAGS $pkicflags
- Linker ...............: $CC $LDFLAGS $LIBS $pkildlibs
+ Compiler .............: $CC $CFLAGS $dependency_cflags
+ Linker ...............: $CC $LDFLAGS $LIBS $dependency_libs
 "
 
 echo "

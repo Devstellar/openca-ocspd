@@ -1,93 +1,57 @@
 #!/bin/bash
+# OpenCA OCSPD certificate request generator.
+# Copyright (c) 2009 by Massimiliano Pala and OpenCA Labs.
 
-prefix="@prefix@"
-token="ocspServerToken"
-defSubject="CN=OCSP Server, O=OpenCA, C=US"
-defAlgor="RSA-SHA256"
-defBits="2048"
+set -eu
+umask 077
 
-echo
-echo "OCSP Key and Certificate Request generation Tool"
-echo "(c) 2009 by Massimiliano Pala and OpenCA Labs"
-echo "    All Rights Reserved"
-echo ""
+config="@ocspd_sysconfdir@/ocspd"
+key="$config/private/responder.key"
+request="$config/req.pem"
+default_subject="/C=US/O=OpenCA/CN=OCSP Server"
 
-echo "Please Enter the Server's Subject (eg., $defSubject):"
-read subject
-
-if [ "x$subject" = "x" ] ; then
-	subject=$defSubject
+if [[ -e "$key" || -L "$key" || -e "$request" || -L "$request" ]]; then
+    printf '%s\n' "The output key or request already exists." >&2
+    exit 1
 fi
 
-echo "Please Enter the Algorithm (default: $defAlgor):"
-read algor
+read -r -p "Subject [$default_subject]: " subject
+read -r -p "Algorithm (RSA or ECDSA) [RSA]: " algorithm
+case "${algorithm^^}" in
+    ""|RSA|RSA-SHA256)
+        read -r -p "RSA key size [2048]: " bits
+        bits=${bits:-2048}
+        if [[ ! "$bits" =~ ^[0-9]{4,5}$ ]] || (( 10#$bits < 2048 || 10#$bits > 16384 )); then
+            printf '%s\n' "Choose an RSA key size between 2048 and 16384 bits." >&2
+            exit 1
+        fi
+        key_options=(-newkey "rsa:$bits")
+        ;;
+    ECDSA|ECDSA-SHA256)
+        read -r -p "EC key size (256, 384 or 521) [384]: " bits
+        case "${bits:-384}" in
+            256) curve=prime256v1 ;;
+            384) curve=secp384r1 ;;
+            521) curve=secp521r1 ;;
+            *) printf '%s\n' "Unsupported EC key size." >&2; exit 1 ;;
+        esac
+        key_options=(-newkey ec -pkeyopt "ec_paramgen_curve:$curve")
+        ;;
+    *) printf '%s\n' "Unsupported key algorithm." >&2; exit 1 ;;
+esac
 
-if [ "x$algor" = "x" ] ; then
-	algor=$defAlgor
+mkdir -p "$config/private"
+temporary=$(mktemp -d "$config/.ocspd-genreq.XXXXXX")
+trap 'rm -rf -- "$temporary"' EXIT
+trap 'exit 1' HUP INT TERM
+openssl req -new "${key_options[@]}" -noenc -sha256 \
+    -subj "${subject:-$default_subject}" -addext "extendedKeyUsage=OCSPSigning" \
+    -keyout "$temporary/key.pem" -out "$temporary/req.pem"
+
+ln -T -- "$temporary/key.pem" "$key"
+if ! ln -T -- "$temporary/req.pem" "$request"; then
+    if [[ "$temporary/key.pem" -ef "$key" ]]; then rm -- "$key"; fi
+    exit 1
 fi
 
-defBits=1024
-[ `echo $algor | egrep -i "rsa"` ] && defBits=2048
-[ `echo $algor | egrep -i "ecdsa"` ] && defBits=384
-
-echo "Please Enter the Key Size (default: $defBits):"
-read bits
-
-if [ "x$bits" = "x" ] ; then
-	bits=$defBits
-fi
-
-echo ""
-echo "Parameters Summary:"
-echo " - prefix ................: $prefix"
-echo " - token Name ............: $token"
-echo " - subject ...............: $subject"
-echo " - algorithm .............: $algor"
-echo " - key size ..............: $bits bits"
-echo
-echo "This tool uses the pki-tool from libpki. The configuration of the"
-echo "token can be found in '$prefix/etc/ocspd/pki/token.d'"
-echo
-echo "[ Use a password when prompted if you want the server key to be encrypted ]"
-echo ""
-
-# Generating a request for the OCSP server
-# pki-tool genreq -config "$prefix/etc/ocspd/pki" -token "$token" \
-#	-newkey -bits $bits -subject "$subject" -algor "$algor" \
-#	-out "$prefix/etc/ocspd/req.pem" -batch
-
-pki-tool genreq -config "$prefix/etc/ocspd/pki" -outkey "$prefix/etc/ocspd/private/key.pem" \
-	-newkey -bits $bits -subject "$subject" -algor "$algor" \
-	-out "$prefix/etc/ocspd/req.pem" -batch
-
-if [ $? -eq 0 ] ; then
-	echo ""
-	echo "Certificate Request:"
-	echo " - $prefix/etc/ocspd/req.pem"
-	echo
-	echo "What's Next ?"
-	echo "============="
-	echo
-	echo "   Please upload the request to your CA. Once you receive the certificate,"
-	echo "   you should put the server certificate in:"
-	echo
-	echo "      $prefix/etc/ocspd/certs/cert.pem"
-	echo
-	echo "   and the CA certificate in:"
-	echo
-	echo "      $prefix/etc/ocspd/certs/cacert.pem."
-	echo ""
-	echo "   Then restart the server to reflect the changes. Remember to"
-	echo "   add/remove the configuration of your CAs from:"
-	echo
-	echo "      $prefix/etc/ocspd/ca.d/"
-	echo
-else
-	echo "ERROR, can not complete task. Please check write permissions for target(s)"
-	echo "[most probably you need administrator privileges to continue]."
-	echo
-	exit 1
-fi
-
-
-exit 0;
+printf 'Private key: %s\nCertificate request: %s\n' "$key" "$request"

@@ -206,14 +206,51 @@ static int certificate_is_current(X509 *cert)
 	       X509_cmp_current_time(X509_get0_notAfter(cert)) > 0;
 }
 
-struct signer_material {
-	X509 *certificate;
-	X509 *issuer;
-	EVP_PKEY *key;
-};
+static STACK_OF(X509) *read_certificate_chain(BIO *input)
+{
+	STACK_OF(X509) *chain;
+	STACK_OF(X509_INFO) *pem;
+
+	if (!input) return NULL;
+	chain = sk_X509_new_null();
+	if (!chain) {
+		BIO_free(input);
+		return NULL;
+	}
+
+	pem = PEM_X509_INFO_read_bio(input, NULL, key_password, NULL);
+	if (pem && sk_X509_INFO_num(pem) > 0) {
+		for (int i = 0; i < sk_X509_INFO_num(pem); i++) {
+			X509_INFO *info = sk_X509_INFO_value(pem, i);
+
+			if (!info->x509 || info->x_pkey || info->crl ||
+			    !sk_X509_push(chain, info->x509)) {
+				sk_X509_pop_free(chain, X509_free);
+				chain = NULL;
+				break;
+			}
+			info->x509 = NULL;
+		}
+		BIO_free(input);
+	} else if (BIO_reset(input) > -1) {
+		X509 *cert = read_certificate(input);
+		if (!cert || !sk_X509_push(chain, cert)) {
+			X509_free(cert);
+			sk_X509_free(chain);
+			chain = NULL;
+		}
+	} else {
+		BIO_free(input);
+		sk_X509_free(chain);
+		chain = NULL;
+	}
+	sk_X509_INFO_pop_free(pem, X509_INFO_free);
+	ERR_clear_error();
+	return chain;
+}
 
 static int load_signer(const char *config, const char *name, toml_datum_t signer,
-		       struct signer_material *material)
+		       struct ocspd_signer *material)
 {
 	const char *password = NULL;
 	toml_datum_t env, path;
@@ -253,48 +290,11 @@ static int load_signer(const char *config, const char *name, toml_datum_t signer
 
 	path = toml_get(signer, "additional_certificates");
 	if (path.type == TOML_STRING) {
-		X509 *extra = read_certificate(open_relative(config, path.u.s));
-		if (!extra)
-			return diagnostic(name, "additional_certificates", "cannot read a PEM or DER certificate");
-		X509_free(extra);
+		material->chain = read_certificate_chain(open_relative(config, path.u.s));
+		if (!material->chain)
+			return diagnostic(name, "additional_certificates", "cannot read a PEM or DER certificate chain");
 	}
 	return 1;
-}
-
-static int check_crl(const char *config, const char *name, const char *path, X509 *issuer)
-{
-	BIO *bio;
-	X509_CRL *crl;
-	int valid;
-
-	if (strstr(path, "://"))
-		return diagnostic(name, "crl", "the checker requires a local CRL file");
-	bio = open_relative(config, path);
-	if (!bio)
-		return diagnostic(name, "crl", "cannot open CRL file");
-	crl = PEM_read_bio_X509_CRL(bio, NULL, key_password, NULL);
-	if (!crl && BIO_reset(bio) == 0) {
-		ERR_clear_error();
-		crl = d2i_X509_CRL_bio(bio, NULL);
-	}
-	BIO_free(bio);
-	if (!crl)
-		return diagnostic(name, "crl", "cannot read a PEM or DER CRL");
-
-	const ASN1_TIME *last = X509_CRL_get0_lastUpdate(crl);
-	const ASN1_TIME *next = X509_CRL_get0_nextUpdate(crl);
-	EVP_PKEY *key = X509_get0_pubkey(issuer);
-	uint32_t usage = X509_get_key_usage(issuer);
-	if (X509_NAME_cmp(X509_CRL_get_issuer(crl), X509_get_subject_name(issuer)) != 0 ||
-	    !(usage & KU_CRL_SIGN) || !key || X509_CRL_verify(crl, key) != 1)
-		valid = diagnostic(name, "crl", "issuer or CRL signature verification failed");
-	else if (!last || !next ||
-		 X509_cmp_current_time(last) >= 0 || X509_cmp_current_time(next) <= 0)
-		valid = diagnostic(name, "crl", "CRL is outside its validity period or has no nextUpdate");
-	else
-		valid = 1;
-	X509_CRL_free(crl);
-	return valid;
 }
 
 static int signer_is_authorized(X509 *issuer, X509 *signer)
@@ -323,7 +323,7 @@ static int lookup_signer(toml_datum_t signers, const char *name)
 }
 
 static X509 *load_issuer(const char *config, const char *name, toml_datum_t entry,
-			 toml_datum_t signers, const struct signer_material *materials,
+			 toml_datum_t signers, const struct ocspd_signer *materials,
 			 int *signer_index)
 {
 	toml_datum_t path, pem;
@@ -428,63 +428,6 @@ static int validate_settings(toml_datum_t root)
 	return 1;
 }
 
-static PKI_X509_CERT *retain_certificate(X509 *certificate)
-{
-	PKI_X509_CERT *wrapped;
-
-	if (!certificate || X509_up_ref(certificate) != 1)
-		return NULL;
-	wrapped = PKI_X509_new_value(PKI_DATATYPE_X509_CERT, certificate, NULL);
-	if (!wrapped) X509_free(certificate);
-	return wrapped;
-}
-
-static PKI_TOKEN *software_token(const char *config, toml_datum_t entry,
-				const struct signer_material *material)
-{
-	PKI_TOKEN *token = PKI_TOKEN_new_null();
-	PKI_X509_KEYPAIR *key;
-	toml_datum_t bundle;
-
-	if (!token) return NULL;
-	token->cert = retain_certificate(material->certificate);
-	if (!token->cert) goto fail;
-
-	if (material->issuer) {
-		token->cacert = retain_certificate(material->issuer);
-		if (!token->cacert) goto fail;
-	}
-
-	if (EVP_PKEY_up_ref(material->key) != 1) goto fail;
-	key = PKI_X509_new_value(PKI_DATATYPE_X509_KEYPAIR, material->key, NULL);
-	if (!key) {
-		EVP_PKEY_free(material->key);
-		goto fail;
-	}
-	if (PKI_TOKEN_set_keypair(token, key) != PKI_OK) {
-		PKI_X509_KEYPAIR_free(key);
-		goto fail;
-	}
-
-	bundle = toml_get(entry, "additional_certificates");
-	if (bundle.type == TOML_STRING) {
-		char *path = config_path(config, bundle.u.s);
-		PKI_X509_CERT_STACK *certs = path ? PKI_X509_CERT_STACK_get(
-			path, PKI_DATA_FORMAT_UNKNOWN, NULL, NULL) : NULL;
-
-		free(path);
-		if (!certs) goto fail;
-		PKI_STACK_X509_CERT_free_all(token->otherCerts);
-		token->otherCerts = certs;
-	}
-
-	return token;
-
-fail:
-	PKI_TOKEN_free(token);
-	return NULL;
-}
-
 static int integer_setting(toml_datum_t table, const char *key, int fallback)
 {
 	toml_datum_t value = toml_get(table, key);
@@ -512,7 +455,7 @@ static int apply_settings(OCSPD_CONFIG *conf, toml_datum_t root)
 	toml_datum_t response = toml_get(root, "response");
 	toml_datum_t revocation = toml_get(root, "revocation");
 	toml_datum_t value;
-	char *address;
+	const char *separator, *host;
 
 	conf->nthreads = integer_setting(server, "threads", conf->nthreads);
 	conf->max_timeout_secs = (unsigned int)integer_setting(
@@ -527,37 +470,31 @@ static int apply_settings(OCSPD_CONFIG *conf, toml_datum_t root)
 	if (!conf->user || !conf->group) return 0;
 
 	value = toml_get(server, "http_version");
-	if (value.type == TOML_STRING) {
-		char *version = strdup(value.u.s);
-		if (!version) return 0;
-		free(conf->http_proto);
-		conf->http_proto = version;
+	conf->http_version = value.type == TOML_STRING && strcmp(value.u.s, "1.1") == 0 ? "1.1" : "1.0";
+
+	host = toml_get(server, "listen").u.s;
+	separator = strrchr(host, ':');
+	if (*host == '[') {
+		conf->listen_host = strndup(host + 1, (size_t)(separator - host - 2));
+	} else {
+		conf->listen_host = strndup(host, (size_t)(separator - host));
 	}
+	conf->listen_port = strdup(separator + 1);
+	if (!conf->listen_host || !conf->listen_port) return 0;
 
-	value = toml_get(server, "listen");
-	size_t address_size = strlen(value.u.s) + sizeof("http://");
-	address = malloc(address_size);
-	if (!address) return 0;
-	snprintf(address, address_size, "http://%s", value.u.s);
-	conf->bindUrl = URL_new(address);
-	free(address);
-	if (!conf->bindUrl)
-		return diagnostic("server", "listen", "cannot configure listen address");
-
-	conf->max_req_size = integer_setting(response, "max_request_bytes", 0);
+	conf->max_req_size = (size_t)integer_setting(response, "max_request_bytes", OCSPD_DEFAULT_MAX_REQUEST);
 	conf->response_validity_seconds = integer_setting(response, "validity_seconds", 0);
-	conf->add_signer_cert = boolean_setting(response, "include_signer_cert", 0);
 	conf->add_issuer_cert = boolean_setting(response, "include_issuer_cert", 0);
 	value = toml_get(response, "responder_id");
 	if (value.type == TOML_STRING && strcmp(value.u.s, "name") == 0)
-		conf->responder_id_type = PKI_X509_OCSP_RESPID_TYPE_BY_NAME;
+		conf->responder_id_by_key = 0;
 
 	value = toml_get(response, "additional_certid_digest");
 	if (value.type == TOML_STRING)
-		conf->digest = (PKI_DIGEST_ALG *)EVP_get_digestbyname(value.u.s);
+		conf->digest = EVP_get_digestbyname(value.u.s);
 	value = toml_get(response, "signature_digest");
 	if (value.type == TOML_STRING)
-		conf->sigDigest = (PKI_DIGEST_ALG *)EVP_get_digestbyname(value.u.s);
+		conf->sigDigest = EVP_get_digestbyname(value.u.s);
 
 	conf->crl_auto_reload = integer_setting(revocation, "reload_interval_seconds",
 						conf->crl_auto_reload);
@@ -568,181 +505,208 @@ static int apply_settings(OCSPD_CONFIG *conf, toml_datum_t root)
 	return 1;
 }
 
-static int add_issuer(OCSPD_CONFIG *conf, const char *name, toml_datum_t entry,
-		      X509 *issuer, PKI_TOKEN *token)
+static STACK_OF(OCSP_CERTID) *issuer_ids_new(X509 *certificate, const EVP_MD *configured_digest)
 {
-	CA_LIST_ENTRY *ca = CA_LIST_ENTRY_new();
-	const char *source = toml_get(entry, "crl").u.s;
-	char *crl;
+	const EVP_MD *digests[] = { EVP_sha1(), EVP_sha256(), EVP_sha384(), EVP_sha512(), NULL };
+	size_t count = sizeof(digests) / sizeof(*digests) - 1;
+	STACK_OF(OCSP_CERTID) *ids = sk_OCSP_CERTID_new_null();
 
-	if (!ca) return 0;
+	if (!ids) return NULL;
+	if (configured_digest) {
+		size_t i = 0;
 
-	ca->ca_id = strdup(name);
-	ca->ca_cert = retain_certificate(issuer);
-	ca->issuer_ids = ca_issuer_ids_new(ca->ca_cert, conf->digest);
-	ca->token = token;
-	ca->token_borrowed = 1;
-	ca->compromised = boolean_setting(entry, "compromised", 0);
-	ca->add_signer_cert = boolean_setting(entry, "include_signer_cert", 0);
-	ca->add_issuer_cert = boolean_setting(entry, "include_issuer_cert", 0);
-
-	if (strncmp(source, "http://", 7) == 0 || strncmp(source, "https://", 8) == 0)
-		crl = strdup(source);
-	else if (!strstr(source, "://"))
-		crl = config_path(conf->cnf_filename, source);
-	else
-		crl = NULL;
-	ca->crl_url = crl ? URL_new(crl) : NULL;
-	free(crl);
-
-	if (!ca->ca_id || !ca->ca_cert || !ca->issuer_ids || !ca->crl_url) {
-		CA_LIST_ENTRY_free(ca);
-		return diagnostic(name, "issuer", "cannot configure issuer certificate or CRL source");
+		while (i < count && EVP_MD_type(digests[i]) != EVP_MD_type(configured_digest)) i++;
+		if (i == count) digests[count++] = configured_digest;
 	}
-	if (!token->cacert) {
-		token->cacert = retain_certificate(issuer);
-		if (!token->cacert) {
-			CA_LIST_ENTRY_free(ca);
-			return 0;
+
+	for (size_t i = 0; i < count; i++) {
+		OCSP_CERTID *id = OCSP_cert_to_id(digests[i], NULL, certificate);
+
+		if (!id || !sk_OCSP_CERTID_push(ids, id)) {
+			OCSP_CERTID_free(id);
+			sk_OCSP_CERTID_pop_free(ids, OCSP_CERTID_free);
+			return NULL;
 		}
 	}
-	if (PKI_STACK_push(conf->ca_list, ca) <= 0) {
-		CA_LIST_ENTRY_free(ca);
+	return ids;
+}
+
+static int check_crl(const CA_LIST_ENTRY *issuer, unsigned int timeout)
+{
+	X509_CRL *crl;
+	const char *error;
+
+	if (strstr(issuer->crl_source, "://"))
+		return diagnostic(issuer->ca_id, "crl", "the checker requires a local CRL file");
+	crl = ocspd_read_crl(issuer->crl_source, timeout);
+	if (!crl)
+		return diagnostic(issuer->ca_id, "crl", "cannot open CRL file or decode its contents");
+	error = ocspd_validate_crl(crl, issuer->ca_cert);
+	X509_CRL_free(crl);
+	return error ? diagnostic(issuer->ca_id, "crl", error) : 1;
+}
+
+static char *crl_source(const char *config, const char *source)
+{
+	if (!strstr(source, "://")) return config_path(config, source);
+	if ((strncmp(source, "http://", 7) && strncmp(source, "https://", 8)) ||
+	    strpbrk(source, "\r\n\t "))
+		return NULL;
+	return strdup(source);
+}
+
+static int load_configuration(toml_datum_t root, OCSPD_CONFIG *conf, int check_only)
+{
+	toml_datum_t signers = toml_get(root, "signers");
+	toml_datum_t issuers = toml_get(root, "issuers");
+	toml_datum_t selection = toml_get(toml_get(root, "server"), "default_signer");
+	int default_index;
+
+	if (!validate_list(signers, "signers") || !validate_list(issuers, "issuers"))
 		return 0;
+	if (selection.type == TOML_UNKNOWN && signers.u.tab.size > 1)
+		return diagnostic("server", "default_signer", "required when there is more than one signer");
+	default_index = selection.type == TOML_STRING ? lookup_signer(signers, selection.u.s) : 0;
+	if (default_index < 0)
+		return diagnostic("server", "default_signer", "unknown signer");
+
+	conf->signers = calloc((size_t)signers.u.tab.size, sizeof(*conf->signers));
+	conf->issuers = calloc((size_t)issuers.u.tab.size, sizeof(*conf->issuers));
+	if (!conf->signers || !conf->issuers)
+		return diagnostic(conf->cnf_filename, "config", "cannot allocate signers or issuers");
+	conf->signer_count = (size_t)signers.u.tab.size;
+	conf->issuer_count = (size_t)issuers.u.tab.size;
+	conf->default_signer = &conf->signers[default_index];
+
+	for (size_t i = 0; i < conf->signer_count; i++) {
+		if (!load_signer(conf->cnf_filename, signers.u.tab.key[i],
+				 signers.u.tab.value[i], &conf->signers[i]))
+			return 0;
 	}
 
-	/* A missing or invalid CRL must allow recovery by reloading it. */
-	if (ocspd_load_ca_crl(ca, conf) != PKI_OK)
-		PKI_log_err("No verified CRL available at startup [CA: %s]", ca->ca_id);
+	for (size_t i = 0; i < conf->issuer_count; i++) {
+		const char *name = issuers.u.tab.key[i];
+		const toml_datum_t entry = issuers.u.tab.value[i];
+		CA_LIST_ENTRY *ca = &conf->issuers[i];
+		int signer_index;
+
+		ca->ca_cert = load_issuer(conf->cnf_filename, name, entry, signers, conf->signers, &signer_index);
+		if (!ca->ca_cert) return 0;
+		ca->ca_id = strdup(name);
+		ca->issuer_ids = issuer_ids_new(ca->ca_cert, conf->digest);
+		ca->crl_source = crl_source(conf->cnf_filename, toml_get(entry, "crl").u.s);
+		ca->signer = &conf->signers[signer_index];
+		ca->compromised = boolean_setting(entry, "compromised", 0);
+		ca->add_issuer_cert = boolean_setting(entry, "include_issuer_cert", 0);
+		if (!ca->ca_id || !ca->issuer_ids || !ca->crl_source)
+			return diagnostic(name, "issuer", "cannot configure issuer certificate or CRL source");
+		if (!ca->signer->issuer) {
+			if (!X509_up_ref(ca->ca_cert)) return 0;
+			ca->signer->issuer = ca->ca_cert;
+		}
+
+		if (check_only) {
+			if (!check_crl(ca, conf->max_timeout_secs)) return 0;
+		} else if (!ocspd_load_ca_crl(ca, conf))
+			ocspd_log_err("No verified CRL available at startup [CA: %s]", name);
+	}
 	return 1;
 }
 
-static void free_startup_config(OCSPD_CONFIG *conf)
+void ocspd_free_config(OCSPD_CONFIG *conf)
 {
 	if (!conf) return;
-	if (conf->ca_list) PKI_STACK_free_all(conf->ca_list);
-	if (conf->loaded_signers) PKI_STACK_TOKEN_free_all(conf->loaded_signers);
-	if (conf->bindUrl) URL_free(conf->bindUrl);
+	for (size_t i = 0; i < conf->issuer_count; i++) {
+		CA_LIST_ENTRY *ca = &conf->issuers[i];
+
+		free(ca->ca_id);
+		free(ca->crl_source);
+		X509_free(ca->ca_cert);
+		sk_OCSP_CERTID_pop_free(ca->issuer_ids, OCSP_CERTID_free);
+		sk_X509_REVOKED_free(ca->crl_list);
+		X509_CRL_free(ca->crl);
+	}
+	for (size_t i = 0; i < conf->signer_count; i++) {
+		struct ocspd_signer *signer = &conf->signers[i];
+
+		X509_free(signer->certificate);
+		X509_free(signer->issuer);
+		EVP_PKEY_free(signer->key);
+		sk_X509_pop_free(signer->chain, X509_free);
+	}
+	free(conf->issuers);
+	free(conf->signers);
 	free(conf->cnf_filename);
 	free(conf->pidfile);
 	free(conf->user);
 	free(conf->group);
 	free(conf->chroot_dir);
-	free(conf->http_proto);
-
-	for (size_t i = 0; i < sizeof(conf->mutexes) / sizeof(*conf->mutexes); i++)
-		PKI_MUTEX_destroy(&conf->mutexes[i]);
-	for (size_t i = 0; i < sizeof(conf->condVars) / sizeof(*conf->condVars); i++)
-		PKI_COND_destroy(&conf->condVars[i]);
-	PKI_RWLOCK_destroy(&conf->crl_lock);
+	free(conf->listen_host);
+	free(conf->listen_port);
+	pthread_rwlock_destroy(&conf->crl_lock);
 	free(conf);
 }
 
-static int load_configuration(const char *filename, toml_datum_t root, OCSPD_CONFIG *conf)
+static OCSPD_CONFIG *read_configuration(const char *filename, int check_only)
 {
-	toml_datum_t signers, issuers, default_signer;
-	struct signer_material *materials;
-	int default_index;
+	OCSPD_CONFIG *conf;
+	toml_result_t parsed;
 	int valid = 0;
+	size_t length = strlen(filename);
 
-	signers = toml_get(root, "signers");
-	issuers = toml_get(root, "issuers");
-	if (!validate_list(signers, "signers") || !validate_list(issuers, "issuers"))
-		return 0;
-	default_signer = toml_get(toml_get(root, "server"), "default_signer");
-	if (default_signer.type == TOML_UNKNOWN && signers.u.tab.size > 1)
-		return diagnostic("server", "default_signer", "required when there is more than one signer");
-	default_index = default_signer.type == TOML_STRING ? lookup_signer(signers, default_signer.u.s) : 0;
-	if (default_index < 0)
-		return diagnostic("server", "default_signer", "unknown signer");
-
-	materials = calloc((size_t)signers.u.tab.size, sizeof(*materials));
-	if (!materials)
-		return diagnostic(filename, "signers", "cannot allocate signer list");
-
-	for (int i = 0; i < signers.u.tab.size; i++) {
-		const char *name = signers.u.tab.key[i];
-		const toml_datum_t entry = signers.u.tab.value[i];
-		if (!load_signer(filename, name, entry, &materials[i]))
-			goto done;
-
-		if (conf) {
-			PKI_TOKEN *token = software_token(filename, entry, &materials[i]);
-			if (!token || PKI_STACK_TOKEN_push(conf->loaded_signers, token) <= 0) {
-				if (token) PKI_TOKEN_free(token);
-				diagnostic(name, "signer", "cannot initialize software signer");
-				goto done;
-			}
-			if (i == default_index) conf->token = token;
-		}
+	if (length >= 4 && strcmp(filename + length - 4, ".xml") == 0) {
+		diagnostic(filename, "config", "convert XML to TOML with ocspd-xml-to-toml before starting OCSPD");
+		return NULL;
 	}
-
-	for (int i = 0; i < issuers.u.tab.size; i++) {
-		const char *name = issuers.u.tab.key[i];
-		const toml_datum_t entry = issuers.u.tab.value[i];
-		int signer_index;
-		X509 *issuer = load_issuer(filename, name, entry, signers, materials, &signer_index);
-		if (!issuer) goto done;
-
-		int accepted;
-		if (conf) {
-			PKI_TOKEN *token = PKI_STACK_TOKEN_get_num(conf->loaded_signers, signer_index);
-			accepted = add_issuer(conf, name, entry, issuer, token);
-		} else {
-			accepted = check_crl(filename, name, toml_get(entry, "crl").u.s, issuer);
-		}
-		X509_free(issuer);
-		if (!accepted) goto done;
+	conf = calloc(1, sizeof(*conf));
+	if (!conf) return NULL;
+	if (pthread_rwlock_init(&conf->crl_lock, NULL) != 0) {
+		free(conf);
+		return NULL;
 	}
+	conf->listenfd = -1;
+	conf->cnf_filename = strdup(filename);
+	conf->nthreads = 5;
+	conf->max_timeout_secs = 5;
+	conf->crl_auto_reload = 3600;
+	conf->crl_check_validity = 600;
+	conf->crl_reload_expired = 1;
+	conf->responder_id_by_key = 1;
+	if (!conf->cnf_filename) goto done;
 
-	if (!conf)
-		printf("Configuration OK (%d signer(s), %d issuer(s))\n", signers.u.tab.size, issuers.u.tab.size);
-	valid = 1;
-
-done:
-	for (int i = 0; i < signers.u.tab.size; i++) {
-		X509_free(materials[i].certificate);
-		X509_free(materials[i].issuer);
-		EVP_PKEY_free(materials[i].key);
-	}
-	free(materials);
-	return valid;
-}
-
-static int read_configuration(const char *filename, OCSPD_CONFIG *conf)
-{
-	toml_result_t parsed = toml_parse_file_ex(filename);
-	int valid = 0;
-
+	parsed = toml_parse_file_ex(filename);
 	if (parsed.ok) {
-		if (validate_table(parsed.toptab, root_settings, "config") &&
-		    validate_settings(parsed.toptab) && (!conf || apply_settings(conf, parsed.toptab)))
-			valid = load_configuration(filename, parsed.toptab, conf);
+		valid = validate_table(parsed.toptab, root_settings, "config") &&
+			validate_settings(parsed.toptab) && apply_settings(conf, parsed.toptab) &&
+			load_configuration(parsed.toptab, conf, check_only);
 	} else {
 		fprintf(stderr, "%s: %s\n", filename, parsed.errmsg);
 	}
 	toml_free(parsed);
 	ERR_clear_error();
-	return valid;
+
+done:
+	if (!valid) {
+		ocspd_free_config(conf);
+		return NULL;
+	}
+	return conf;
 }
 
 int ocspd_check_config(const char *filename)
 {
-	return read_configuration(filename, NULL) ? 0 : 1;
+	OCSPD_CONFIG *conf = read_configuration(filename, 1);
+
+	if (!conf) return 1;
+	printf("Configuration OK (%zu signer(s), %zu issuer(s))\n", conf->signer_count, conf->issuer_count);
+	ocspd_free_config(conf);
+	return 0;
 }
 
 OCSPD_CONFIG *ocspd_load_toml_config(const char *filename)
 {
-	OCSPD_CONFIG *conf = ocspd_config_new(filename);
-	if (!conf) return NULL;
+	OCSPD_CONFIG *conf = read_configuration(filename, 0);
 
-	conf->loaded_signers = PKI_STACK_TOKEN_new();
-	conf->ca_list = PKI_STACK_new((void (*)(void *))CA_LIST_ENTRY_free);
-	if (!conf->loaded_signers || !conf->ca_list || !read_configuration(filename, conf)) {
-		free_startup_config(conf);
-		return NULL;
-	}
-
-	PKI_log(PKI_LOG_INFO, "Loaded TOML configuration [%s]", filename);
+	if (conf) ocspd_log(LOG_INFO, "Loaded TOML configuration [%s]", filename);
 	return conf;
 }

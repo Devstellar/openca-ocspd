@@ -52,11 +52,6 @@ SYSTEM_LIBS		= @sys_ldlibs@
 
 # =================================================
 
-LIBPKI_CFLAGS		= ${sys_cflags} ${pkicflags}
-LIBPKI_LDLIBS		= ${sys_ldlibs} ${pkildlibs}
-
-# ================================================
-
 POD2MAN			= @POD2MAN@
 
 ## this is an implementation of GNU's "install -D"

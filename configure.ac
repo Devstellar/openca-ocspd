@@ -259,50 +259,19 @@ my_cflags=$EXTRA_CFLAGS
 AC_SUBST(EXTRA_CFLAGS)
 AC_SUBST(my_cflags)
 
-dnl ========================= LIBPKI OPTS ================================
-
-AC_ARG_WITH( libpki-prefix,
-[  --with-libpki-prefix=DIR          libpki prefix directory],
-[ libpki_prefix=$withval ] , [ libpki_prefix= ] )
-
-AC_SUBST(libpki_prefix)
-
-AC_MSG_RESULT([with libpki-prefix     : $libpki_prefix ])
-
-if [[ "x$libpki_prefix" != x ]]; then
-        libpki_path=$libpki_prefix/lib
-        libpki_config="${libpki_prefix}/bin/libpki-config"
-else
-        AC_PATH_PROG( libpki_config, libpki-config, libpki-config,
-                ${prefix}/bin:$PATH:/bin:/usr/bin:/usr/local/bin:/usr/local/libpki/bin:/opt/csw/bin:/opt/csw/libpki/bin)
-
+dnl ========================= DEPENDENCIES =============================
+AC_ARG_VAR([PKG_CONFIG], [path to pkg-config])
+AC_ARG_VAR([PKG_CONFIG_PATH], [additional pkg-config search paths])
+: "${PKG_CONFIG:=pkg-config}"
+AC_MSG_CHECKING([for OpenSSL and libcurl])
+if ! "$PKG_CONFIG" --print-errors --exists 'openssl >= 3.0' 'libcurl >= 7.81'; then
+	AC_MSG_ERROR([OpenSSL >= 3.0 and libcurl >= 7.81 development files are required])
 fi
-
-if ! [[ -x "$libpki_config" ]] ; then
-        AC_MSG_ERROR([**** ERROR: Can not find libpki-config ($libpki_config)
-command!])
-fi
-
-pkiprefix=`${libpki_config} --prefix`
-pkipath="${libpki_prefix}/lib"
-# libpki_cflags="-I`${libpki_config} --prefix`/include "
-pkicflags="`${libpki_config} --cflags` -I`${libpki_config} --prefix`/include"
-# pkildlibs="-L`${libpki_config} --prefix`/lib -lpki"
-pkildlibs="`${libpki_config} --libs`"
-pkiversion=`${libpki_config} --version`
-pkiversion_num=`echo $pkiversion | sed "s|\.||g"`
-
-pkirequired="0.8.8"
-pkirequired_num=`echo $pkirequired | sed "s|\.||g"`
-
-if [[ $pkiversion_num -lt $pkirequired_num ]] ; then
-	AC_MSG_ERROR([**** ERROR: Min LibPKI supported ver. $pkirequired (found $pkiversion)]);
-fi
-
-AC_SUBST(pkiprefix)
-AC_SUBST(pkildlibs)
-AC_SUBST(pkicflags)
-AC_SUBST(pkipath)
+dependency_cflags=$("$PKG_CONFIG" --cflags 'openssl >= 3.0' 'libcurl >= 7.81')
+dependency_libs=$("$PKG_CONFIG" --libs 'openssl >= 3.0' 'libcurl >= 7.81')
+AC_MSG_RESULT([yes])
+AC_SUBST(dependency_cflags)
+AC_SUBST(dependency_libs)
 AC_SUBST(DESTDIR)
 
 dnl ========================== Install Builder Path Search ===================
@@ -464,8 +433,8 @@ Configuration for $PACKAGE_NAME $VERSION :
  Host System Type .....: $host
  Install path .........: $prefix
  Preprocessor .........: $CC $CPPFLAGS
- Compiler .............: $CC $CFLAGS $pkicflags
- Linker ...............: $CC $LDFLAGS $LIBS $pkildlibs
+ Compiler .............: $CC $CFLAGS $dependency_cflags
+ Linker ...............: $CC $LDFLAGS $LIBS $dependency_libs
 "
 
 echo "

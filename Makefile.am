@@ -69,6 +69,9 @@ bin_SCRIPTS = \
 
 pkgconfig_DATA = contrib/openca-ocspd.pc
 
+check-local:
+	python3 "$(srcdir)/test/native-integration.py" "$(abs_builddir)/src/ocspd/ocspd"
+
 pkgconfigdir = @libdir@/pkgconfig
 
 help::

@@ -1,8 +1,9 @@
 # OCSPD configuration in TOML
 
 OCSPD loads TOML from `--sysconfdir/ocspd/ocspd.toml` by default. To use a
-different file, pass `-c FILE` or set `OCSPD_CONF`. An explicit `.xml` file
-still uses the legacy loader.
+different TOML file, pass `-c FILE` or set `OCSPD_CONF`. Earlier XML
+configurations must be converted before starting this version. Configurations
+already migrated to TOML can be used as they are.
 
 From the source tree, with Python 3 and OCSPD built against OpenSSL 3:
 
@@ -23,8 +24,8 @@ On an existing installation, place the validated candidate at
 `/etc/ocspd/ocspd.toml` before running `make install` with
 `--sysconfdir=/etc`. Set its permissions so the service account can read it.
 When that file exists, the installer skips its entire configuration install
-step. It also skips the step on XML-only installations so that upgrades leave
-the current configuration usable. A fresh installation installs a TOML sample
+step. It also skips the step on XML-only installations so that the original XML is available to
+the converter. A fresh installation installs a TOML sample
 with file paths to fill in.
 
 For systemd, update the existing unit to pass `-c /etc/ocspd/ocspd.toml`.
@@ -80,7 +81,10 @@ Legacy options with no automatic mapping, including hardware tokens, inline
 passwords, per-CA certificate overrides, and implicit CRL distribution points,
 are reported during conversion. Explicit HTTP(S) CRL URLs are preserved. The
 checker requires a local CRL, so check such a candidate using a local copy of
-that CA's published CRL in a separate candidate file.
+that CA's published CRL in a separate candidate file. At runtime, HTTPS CRL
+downloads verify the server certificate and hostname using the system trust
+store. Set `SSL_CERT_FILE` for the process to use an alternate CA bundle.
+The request timeout also bounds a CRL download.
 
 Legacy flags `includeSignerCert`, `includeIssuerCert` and `caCompromised` read a
 numeric value with `atoi`. The converted flags preserve the effective value,
@@ -89,7 +93,10 @@ the service to TOML.
 
 OCSPD accepts SHA-1, SHA-256, SHA-384, and SHA-512 CertIDs by default.
 `response.additional_certid_digest` adds a digest such as SHA-224.
-`response.signature_digest` selects the digest for signing responses.
+`response.signature_digest` selects the digest for signing responses. If it is
+omitted, OpenSSL uses the signing key's default. OCSPD embeds the signing
+certificate for compatibility with existing clients and uses
+`include_issuer_cert` to decide whether to include the rest of the chain.
 
 The TOML parser is [tomlc17](https://github.com/cktan/tomlc17), release
 `R261116`, commit `bfc5b9cd953daa07d095dc7e893954b2115ee8e0`. The source files

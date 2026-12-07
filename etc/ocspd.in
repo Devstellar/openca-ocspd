@@ -15,7 +15,6 @@ run="@ocspd_localstatedir@/run";
 
 ocspd="${sbin}/ocspd";
 conf="${etc}/ocspd.toml";
-[ -f "$conf" ] || conf="${etc}/ocspd.xml";
 
 memdebug="valgrind"
 memopts="--leak-check=full --show-reachable=yes --show-leak-kinds=definite --trace-children=yes --track-origins=yes --suppressions=${etc}/openssl.sup -v"

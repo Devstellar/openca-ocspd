@@ -1,271 +1,100 @@
-/* OpenCA OCSP responder
-* (c) 2000-2006 by Massimiliano Pala and OpenCA Group
-* All Rights Reserved
-*
-* ===================================================================
-* Released under OpenCA LICENSE
-*/
+#ifndef OCSPD_GENERAL_H
+#define OCSPD_GENERAL_H
 
-#ifndef HEADER_OPENCA_OCSPD_GENERAL_H
-#define HEADER_OPENCA_OCSPD_GENERAL_H
-
-#if defined(__clang__) || defined (__GNUC__)
-# define ATTRIBUTE_NO_SANITIZE_ADDRESS __attribute__((no_sanitize_address))
-#else
-# define ATTRIBUTE_NO_SANITIZE_ADDRESS
+#ifdef HAVE_CONFIG_H
+#include "config.h"
 #endif
-
-#include <libpki/pki.h>
-#include <libpki/libpkiv.h>
-
-#include <strings.h>
-#include <errno.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/types.h>
-#include <grp.h>
-#include <pwd.h>
+#include "ocspdv.h"
 
 #include <pthread.h>
+#include <stddef.h>
+#include <sys/types.h>
+#include <syslog.h>
+#include <time.h>
 
-#include <ocspdv.h>
+#include <openssl/ocsp.h>
 
-#include <cache.h>
+#define OCSPD_DEFAULT_MAX_REQUEST 65535
 
-#define HTTP_GET		1
-#define HTTP_POST_METHOD	"POST"
-#define HTTP_GET_METHOD		"GET"
+struct ocspd_signer {
+	X509 *certificate;
+	X509 *issuer;
+	EVP_PKEY *key;
+	STACK_OF(X509) *chain;
+};
 
-#define OCSP_REQ_TYPE		"application/ocsp-request"
-#define OCSP_RESP_TYPE		"application/ocsp-response"
-
-#define BASE_SECTION    	"ocspd"
-
-#define ENV_OCSPD_USER		"user"
-#define ENV_OCSPD_GROUP		"group"
-
-#define OCSP_REQ_CONTENT_TYPE	"application/ocsp-request"
-#define OCSP_RESP_CONTENT_TYPE	"application/ocsp-response"
-
-#define APP_PASS_LEN    1024
-
-#define OCSP_DEFAULT_HTTP_PROTO		"1.1"
-
-#define OCSPD_SRV_OK	0
-#define OCSPD_SRV_ERR	-1
-
-#if (LIBPKI_VERSION_NUMBER <= 0x00080700L )
-typedef enum {
-	PKI_X509_OCSP_RESPID_NOT_SET       = -1,
-        PKI_X509_OCSP_RESPID_TYPE_BY_NAME  =  0,
-        PKI_X509_OCSP_RESPID_TYPE_BY_KEYID =  1
-} PKI_X509_OCSP_RESPID_TYPE;
-#endif
-
-typedef struct crl_data
-	{
-		/* CRL access method OCSP_CRL_METHOD_... */
-		/* Filename */
-		URL *url;
-
-		X509_CRL *crl;
-	} CRL_DATA;
-
-typedef struct x509_crl_entry 
-	{
-		long reason;
-
-		/* Serial Number of the entry */
-		ASN1_INTEGER *serial;
-
-		/* Revocation Time */
-		ASN1_TIME *rev_time;
-
-		/* Invalidity time, if reason in KeyTime or
-		 * CAKeyTime  */
-		ASN1_GENERALIZEDTIME *invalidity_time;
-
-		/* Hold Instruction, if present */
-		ASN1_OBJECT *hold_instr;
-
-	} X509_CRL_ENTRY;
-
-/* List of available CAs */
-typedef struct ca_list_st {
-
-	/* CA Identifier - Name from config file */
+typedef struct {
 	char *ca_id;
-
-	/* CA Status - If compromised > 0 respond all revoked */
-	int compromised;
-
-	/* CA certificate */
-	PKI_X509_CERT *ca_cert;
-
-	/* Issuer identifiers for supported CertID digests */
+	char *crl_source;
+	X509 *ca_cert;
 	STACK_OF(OCSP_CERTID) *issuer_ids;
-
-	/* CA certificate URL */
-	URL *ca_url;
-
-	/* CRL URL */
-	URL *crl_url;
-
-	/* CRL data */
-	PKI_X509_CRL *crl;
-
-	/* Pointer to the list of CRLs entries */
+	X509_CRL *crl;
 	STACK_OF(X509_REVOKED) *crl_list;
-
-	/* TOKEN to be used with this CA - if null, the default
-         * one will be used */
-	PKI_X509_CERT *server_cert;
-
-	char *token_name;
-	char *token_config_dir;
-	PKI_TOKEN *token;
-	int token_borrowed;
-	
-	/* CREDS for TLS connections */
-	PKI_CRED * creds;
-
-	/* Basic Template for the response */
-	PKI_OCSP_RESP * resp_template;
-
-	/* CA Cache */
-	OCSPD_CACHE * oc;
-
-	/* Certificates in Signatures */
-	int add_signer_cert;
+	struct ocspd_signer *signer;
+	int compromised;
 	int add_issuer_cert;
-
 } CA_LIST_ENTRY;
 
 typedef struct {
-	pthread_t thread_tid;
-	long thread_count;
-} Thread;
-
-typedef struct {
-	int iget;
-	int iput;
-
-	int connfd;
-	int listenfd;
-	int nthreads;
-
-	int *clifd;
-
-	Thread *threads_list;
-} OPENCA_GENCFG;
-
-typedef struct ocspd_config {
-
-	/* Configuration file name */
 	char *cnf_filename;
-	char *ca_config_dir;
 	char *pidfile;
-
-	/* CONF strucutre pointer */
-	PKI_CONFIG * conf;
-
-	/* Verbose Flag */
-	int verbose;
-	int debug;
-	int testmode;
-
-	/* Default Response's validity time */
-	int response_validity_seconds;
-
-	int flags;
-
-	// CRL_DATA crl_data;
-
-	/* User and Group the processes will run as */
 	char *user;
 	char *group;
 	char *chroot_dir;
-
-	/* Digest to be used */
-	PKI_DIGEST_ALG *digest;
-	PKI_DIGEST_ALG *sigDigest;
-
-	/* Responder Identifier Type */
-	int responder_id_type;
-
-	/* OCSP responder default token */
-	char *token_name;
-	char *token_config_dir;
-	PKI_TOKEN *token;
-	PKI_TOKEN_STACK *loaded_signers;
-
-	/* CAs entry list */
-	PKI_STACK *ca_list;
-
-	/* CRL validity period checking */
-	int crl_check_validity;
-	int crl_auto_reload;
-	int crl_reload_expired;
-
-	/* DataBase Related */
-	URL *db_url;
-	int db_persistant;
-
-	/* Network related */
-	ssize_t max_req_size;
-	unsigned int max_timeout_secs;
-	char * http_proto;
-	char * base_uri;
-	URL  * bindUrl;
-
-	/* Certificates in Signatures */
-	int add_signer_cert;
-	int add_issuer_cert;
-
-	int *clifd;
-	int connfd;
+	char *listen_host;
+	char *listen_port;
+	const char *http_version;
 	int listenfd;
-
+	unsigned int max_timeout_secs;
+	size_t max_req_size;
 	int nthreads;
-	Thread *threads_list;
-
-	PKI_MUTEX mutexes[3];
-	PKI_COND  condVars[2];
-
-	// PKI_RWLOCK config_lock;
-	PKI_RWLOCK crl_lock;
-
+	int verbose;
+	int debug;
+	int testmode;
+	int response_validity_seconds;
+	const EVP_MD *digest;
+	const EVP_MD *sigDigest;
+	int responder_id_by_key;
+	int add_issuer_cert;
+	int crl_auto_reload;
+	int crl_check_validity;
+	int crl_reload_expired;
+	struct ocspd_signer *signers;
+	size_t signer_count;
+	struct ocspd_signer *default_signer;
+	CA_LIST_ENTRY *issuers;
+	size_t issuer_count;
+	pthread_rwlock_t crl_lock;
 } OCSPD_CONFIG;
 
-#define CTRL_MUTEX      0
-#define CLIFD_MUTEX     1
-#define SRVFD_MUTEX     2
+struct connection {
+	int fd;
+	struct timespec deadline;
+};
 
-#define CLIFD_COND      0
-#define SRVFD_COND      1
+extern int ocspd_log_level;
+extern int ocspd_log_stdout;
 
-#define CRL_REASON_UNSPECIFIED				0
-#define CRL_REASON_KEY_COMPROMISE			1
-#define CRL_REASON_CA_COMPROMISE			2
-#define CRL_REASON_AFFILIATION_CHANGED		3
-#define CRL_REASON_SUPERSEDED				4
-#define CRL_REASON_CESSATION_OF_OPERATION	5
-#define CRL_REASON_CERTIFICATE_HOLD			6
-#define CRL_REASON_REMOVE_FROM_CRL			8
-#define CRL_REASON_HOLD_INSTRUCTION			9
-#define CRL_REASON_KEY_TIME					10
-#define CRL_REASON_CA_KEY_TIME				11
+void ocspd_log(int level, const char *format, ...)
+	__attribute__((format(printf, 2, 3)));
+#define ocspd_log_err(...) ocspd_log(LOG_ERR, __VA_ARGS__)
+#define ocspd_log_debug(...) ocspd_log(LOG_DEBUG, __VA_ARGS__)
 
-#define SHARED_MEM_BLOCK_SIZE				8192
+int ocspd_listen(const OCSPD_CONFIG *conf);
+int ocspd_drop_privileges(const OCSPD_CONFIG *conf);
+int ocspd_run(OCSPD_CONFIG *conf, int ready_fd);
 
-#include "ocspd.h"
-#include "core.h"
-#include "configuration.h"
-#include "config.h"
-#include "response.h"
-#include "request.h"
-#include "crl.h"
-#include "cache.h"
+int ocspd_connection_init(struct connection *conn, int fd, unsigned int timeout);
+ssize_t ocspd_connection_read(struct connection *conn, void *data, size_t size);
+int ocspd_connection_write(struct connection *conn, const void *data, size_t size);
+OCSP_REQUEST *ocspd_req_get_socket(struct connection *conn, const OCSPD_CONFIG *conf);
+OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *conf);
+int ocspd_resp_send_socket(struct connection *conn, OCSP_RESPONSE *response, const OCSPD_CONFIG *conf);
 
-#define HTTP_POST		0
+const char *ocspd_crl_error(const X509_CRL *crl);
+const char *ocspd_validate_crl(X509_CRL *crl, X509 *issuer);
+X509_CRL *ocspd_read_crl(const char *source, unsigned int timeout);
+int ocspd_load_ca_crl(CA_LIST_ENTRY *ca, OCSPD_CONFIG *conf);
+int ocspd_start_crl_maintenance(OCSPD_CONFIG *conf);
+
 #endif

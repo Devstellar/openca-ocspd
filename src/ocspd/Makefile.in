@@ -98,8 +98,8 @@ am__installdirs = "$(DESTDIR)$(sbindir)"
 PROGRAMS = $(sbin_PROGRAMS)
 am_ocspd_OBJECTS = ocspd-ocspd.$(OBJEXT) ocspd-core.$(OBJEXT) \
 	ocspd-threads.$(OBJEXT) ocspd-request.$(OBJEXT) \
-	ocspd-response.$(OBJEXT) ocspd-config.$(OBJEXT) \
-	ocspd-crl.$(OBJEXT) ocspd-cache.$(OBJEXT) \
+	ocspd-response.$(OBJEXT) \
+	ocspd-crl.$(OBJEXT) \
 	ocspd-config_toml.$(OBJEXT) ocspd-tomlc17.$(OBJEXT)
 ocspd_OBJECTS = $(am_ocspd_OBJECTS)
 ocspd_DEPENDENCIES =
@@ -287,8 +287,6 @@ infodir = @infodir@
 install_sh = @install_sh@
 libdir = @libdir@
 libexecdir = @libexecdir@
-libpki_config = @libpki_config@
-libpki_prefix = @libpki_prefix@
 localedir = @localedir@
 localstatedir = @localstatedir@
 mandir = @mandir@
@@ -299,10 +297,8 @@ mybits = @mybits@
 oldincludedir = @oldincludedir@
 openca_prefix = @openca_prefix@
 pdfdir = @pdfdir@
-pkicflags = @pkicflags@
-pkildlibs = @pkildlibs@
-pkipath = @pkipath@
-pkiprefix = @pkiprefix@
+dependency_cflags = @dependency_cflags@
+dependency_libs = @dependency_libs@
 prefix = @prefix@
 program_transform_name = @program_transform_name@
 psdir = @psdir@
@@ -329,9 +325,7 @@ ocspd_SOURCES = \
 	threads.c \
 	request.c \
 	response.c \
-	config.c \
 	crl.c \
-	cache.c \
 	config_toml.c \
 	config_toml.h \
 	tomlc17.c \
@@ -341,8 +335,8 @@ EXTRA_DIST = \
 	includes/*.h \
 	tomlc17.LICENSE
 
-ocspd_CPPFLAGS = -I. $(LIBPKI_CFLAGS)
-ocspd_LDADD = $(LIBPKI_LDLIBS)
+ocspd_CPPFLAGS = -I. $(dependency_cflags) $(sys_cflags)
+ocspd_LDADD = $(dependency_libs) $(sys_ldlibs)
 all: all-am
 
 .SUFFIXES:
@@ -437,8 +431,6 @@ mostlyclean-compile:
 distclean-compile:
 	-rm -f *.tab.c
 
-@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/ocspd-cache.Po@am__quote@
-@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/ocspd-config.Po@am__quote@
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/ocspd-core.Po@am__quote@
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/ocspd-crl.Po@am__quote@
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/ocspd-config_toml.Po@am__quote@
@@ -539,20 +531,6 @@ ocspd-response.obj: response.c
 @AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
 @am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ocspd_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o ocspd-response.obj `if test -f 'response.c'; then $(CYGPATH_W) 'response.c'; else $(CYGPATH_W) '$(srcdir)/response.c'; fi`
 
-ocspd-config.o: config.c
-@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ocspd_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT ocspd-config.o -MD -MP -MF $(DEPDIR)/ocspd-config.Tpo -c -o ocspd-config.o `test -f 'config.c' || echo '$(srcdir)/'`config.c
-@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/ocspd-config.Tpo $(DEPDIR)/ocspd-config.Po
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='config.c' object='ocspd-config.o' libtool=no @AMDEPBACKSLASH@
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
-@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ocspd_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o ocspd-config.o `test -f 'config.c' || echo '$(srcdir)/'`config.c
-
-ocspd-config.obj: config.c
-@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ocspd_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT ocspd-config.obj -MD -MP -MF $(DEPDIR)/ocspd-config.Tpo -c -o ocspd-config.obj `if test -f 'config.c'; then $(CYGPATH_W) 'config.c'; else $(CYGPATH_W) '$(srcdir)/config.c'; fi`
-@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/ocspd-config.Tpo $(DEPDIR)/ocspd-config.Po
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='config.c' object='ocspd-config.obj' libtool=no @AMDEPBACKSLASH@
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
-@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ocspd_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o ocspd-config.obj `if test -f 'config.c'; then $(CYGPATH_W) 'config.c'; else $(CYGPATH_W) '$(srcdir)/config.c'; fi`
-
 ocspd-crl.o: crl.c
 @am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ocspd_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT ocspd-crl.o -MD -MP -MF $(DEPDIR)/ocspd-crl.Tpo -c -o ocspd-crl.o `test -f 'crl.c' || echo '$(srcdir)/'`crl.c
 @am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/ocspd-crl.Tpo $(DEPDIR)/ocspd-crl.Po
@@ -566,20 +544,6 @@ ocspd-crl.obj: crl.c
 @AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='crl.c' object='ocspd-crl.obj' libtool=no @AMDEPBACKSLASH@
 @AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
 @am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ocspd_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o ocspd-crl.obj `if test -f 'crl.c'; then $(CYGPATH_W) 'crl.c'; else $(CYGPATH_W) '$(srcdir)/crl.c'; fi`
-
-ocspd-cache.o: cache.c
-@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ocspd_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT ocspd-cache.o -MD -MP -MF $(DEPDIR)/ocspd-cache.Tpo -c -o ocspd-cache.o `test -f 'cache.c' || echo '$(srcdir)/'`cache.c
-@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/ocspd-cache.Tpo $(DEPDIR)/ocspd-cache.Po
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='cache.c' object='ocspd-cache.o' libtool=no @AMDEPBACKSLASH@
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
-@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ocspd_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o ocspd-cache.o `test -f 'cache.c' || echo '$(srcdir)/'`cache.c
-
-ocspd-cache.obj: cache.c
-@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ocspd_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT ocspd-cache.obj -MD -MP -MF $(DEPDIR)/ocspd-cache.Tpo -c -o ocspd-cache.obj `if test -f 'cache.c'; then $(CYGPATH_W) 'cache.c'; else $(CYGPATH_W) '$(srcdir)/cache.c'; fi`
-@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/ocspd-cache.Tpo $(DEPDIR)/ocspd-cache.Po
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='cache.c' object='ocspd-cache.obj' libtool=no @AMDEPBACKSLASH@
-@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
-@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ocspd_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -c -o ocspd-cache.obj `if test -f 'cache.c'; then $(CYGPATH_W) 'cache.c'; else $(CYGPATH_W) '$(srcdir)/cache.c'; fi`
 
 ocspd-config_toml.o: config_toml.c
 @am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(ocspd_CPPFLAGS) $(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS) -MT ocspd-config_toml.o -MD -MP -MF $(DEPDIR)/ocspd-config_toml.Tpo -c -o ocspd-config_toml.o `test -f 'config_toml.c' || echo '$(srcdir)/'`config_toml.c
