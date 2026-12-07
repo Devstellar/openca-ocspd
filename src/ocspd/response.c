@@ -8,24 +8,24 @@
  
 #include "general.h"
 
+#include <stdio.h>
+
+#include <openssl/bn.h>
+
 
 struct response_signer {
-	PKI_TOKEN *token;
+	struct ocspd_signer *token;
 	X509 *certificate;
 	int include_issuer;
 };
 
-static int add_chain(OCSP_BASICRESP *response, PKI_TOKEN *token)
+static int add_chain(OCSP_BASICRESP *response, struct ocspd_signer *token)
 {
-	if (token->cacert && token->cacert->value &&
-	    !OCSP_basic_add1_cert(response, token->cacert->value))
+	if (token->issuer && !OCSP_basic_add1_cert(response, token->issuer))
 		return 0;
 
-	for (int i = 0; i < PKI_STACK_X509_CERT_elements(token->otherCerts); i++) {
-		PKI_X509_CERT *certificate = PKI_STACK_X509_CERT_get_num(token->otherCerts, i);
-
-		if (certificate && certificate->value &&
-		    !OCSP_basic_add1_cert(response, certificate->value))
+	for (int i = 0; i < sk_X509_num(token->chain); i++) {
+		if (!OCSP_basic_add1_cert(response, sk_X509_value(token->chain, i)))
 			return 0;
 	}
 	return 1;
@@ -52,24 +52,50 @@ static int invalidate_test_signature(OCSP_BASICRESP *response)
 static int sign_response(OCSP_BASICRESP *response, const OCSPD_CONFIG *conf,
 			 const struct response_signer *signer)
 {
-	PKI_TOKEN *token = signer->token;
+	struct ocspd_signer *token = signer->token;
 	const EVP_MD *digest = conf->sigDigest;
-	unsigned long flags = conf->responder_id_type == PKI_X509_OCSP_RESPID_TYPE_BY_KEYID
+	unsigned long flags = conf->responder_id_by_key
 		? OCSP_RESPID_KEY : 0;
 
-	if (!token || !token->keypair || !token->keypair->value || !signer->certificate)
-		return 0;
-	if (!digest && token->algor)
-		digest = PKI_X509_ALGOR_VALUE_get_digest(token->algor);
+	if (!token || !token->key || !signer->certificate) return 0;
 
-	/* Keep the signing certificate embedded, as in the libpki wire response. */
-	if (!OCSP_basic_sign(response, signer->certificate, token->keypair->value,
+	/* Always embed the signer certificate for existing clients. */
+	if (!OCSP_basic_sign(response, signer->certificate, token->key,
 			     digest, NULL, flags))
 		return 0;
 	if (signer->include_issuer && !add_chain(response, token))
 		return 0;
 
 	return !conf->testmode || invalidate_test_signature(response);
+}
+
+static X509_REVOKED *find_revoked(CA_LIST_ENTRY *ca, const ASN1_INTEGER *serial)
+{
+	int low = 0, high = ca->crl_list ? sk_X509_REVOKED_num(ca->crl_list) : 0;
+
+	while (low < high) {
+		int middle = low + (high - low) / 2;
+		X509_REVOKED *revoked = sk_X509_REVOKED_value(ca->crl_list, middle);
+		int order = ASN1_INTEGER_cmp(X509_REVOKED_get0_serialNumber(revoked), serial);
+
+		if (order == 0) return revoked;
+		if (order < 0) low = middle + 1;
+		else high = middle;
+	}
+	return NULL;
+}
+
+static CA_LIST_ENTRY *find_issuer(OCSPD_CONFIG *conf, OCSP_CERTID *id)
+{
+	for (size_t i = 0; i < conf->issuer_count; i++) {
+		CA_LIST_ENTRY *ca = &conf->issuers[i];
+
+		for (int j = 0; j < sk_OCSP_CERTID_num(ca->issuer_ids); j++) {
+			if (OCSP_id_issuer_cmp(sk_OCSP_CERTID_value(ca->issuer_ids, j), id) == 0)
+				return ca;
+		}
+	}
+	return NULL;
 }
 
 static int add_status(OCSP_BASICRESP *response, OCSP_CERTID *id, CA_LIST_ENTRY *ca,
@@ -87,7 +113,7 @@ static int add_status(OCSP_BASICRESP *response, OCSP_CERTID *id, CA_LIST_ENTRY *
 		status = V_OCSP_CERTSTATUS_REVOKED;
 		reason = OCSP_REVOKED_STATUS_CACOMPROMISE;
 		revoked_at = this_update;
-	} else if ((entry = OCSPD_REVOKED_find(ca, serial)) != NULL) {
+	} else if ((entry = find_revoked(ca, serial)) != NULL) {
 		ASN1_ENUMERATED *reason_value = X509_REVOKED_get_ext_d2i(entry, NID_crl_reason, NULL, NULL);
 
 		status = V_OCSP_CERTSTATUS_REVOKED;
@@ -111,10 +137,12 @@ static int add_status(OCSP_BASICRESP *response, OCSP_CERTID *id, CA_LIST_ENTRY *
 	if (verbose) {
 		const char *message = status == V_OCSP_CERTSTATUS_GOOD ? "valid certificate status" :
 			status == V_OCSP_CERTSTATUS_REVOKED ? "certificate revoked" : "request for non recognized CA";
-		char *number = PKI_INTEGER_get_parsed(serial);
+		BIGNUM *value = ASN1_INTEGER_to_BN(serial, NULL);
+		char *number = value ? BN_bn2dec(value) : NULL;
 
-		PKI_log(PKI_LOG_INFO, "%s [serial %s]", message, number ? number : "?");
-		if (number) PKI_Free(number);
+		ocspd_log(LOG_INFO, "%s [serial %s]", message, number ? number : "?");
+		OPENSSL_free(number);
+		BN_free(value);
 	}
 	return 1;
 }
@@ -134,16 +162,14 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 		if (!id || !OCSP_id_get0_info(NULL, NULL, NULL, &serial, id) || !serial)
 			return OCSP_RESPONSE_STATUS_MALFORMEDREQUEST;
 
-		ca = OCSPD_CA_ENTRY_find(conf, id);
+		ca = find_issuer(conf, id);
 		if (ca) {
-			PKI_TOKEN *token = ca->token ? ca->token : conf->token;
-			PKI_X509_CERT *cert = !ca->token && ca->server_cert ? ca->server_cert
-				: token ? token->cert : NULL;
-			X509 *certificate = cert ? cert->value : NULL;
+			struct ocspd_signer *token = ca->signer;
+			X509 *certificate = token->certificate;
 			const char *crl_error = ocspd_crl_error(ca->crl);
 
 			if (crl_error) {
-				PKI_log(PKI_LOG_INFO, "Revocation status unavailable [CA: %s, Error: %s]",
+				ocspd_log(LOG_INFO, "Revocation status unavailable [CA: %s, Error: %s]",
 					ca->ca_id, crl_error);
 				return OCSP_RESPONSE_STATUS_TRYLATER;
 			}
@@ -183,18 +209,18 @@ OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *conf)
 		goto done;
 
 	/* Copy CRL entries into the response while the verified snapshot is locked. */
-	PKI_RWLOCK_read_lock(&conf->crl_lock);
+	pthread_rwlock_rdlock(&conf->crl_lock);
 	status = add_request_statuses(basic, request, conf, this_update, next_update, &signer);
-	PKI_RWLOCK_release_read(&conf->crl_lock);
+	pthread_rwlock_unlock(&conf->crl_lock);
 	if (status != OCSP_RESPONSE_STATUS_SUCCESSFUL)
 		goto done;
 
-	if (!signer.certificate && conf->token && conf->token->cert) {
-		signer.token = conf->token;
-		signer.certificate = conf->token->cert->value;
+	if (!signer.certificate) {
+		signer.token = conf->default_signer;
+		signer.certificate = conf->default_signer->certificate;
 	}
 	if (!OCSP_copy_nonce(basic, request) || !sign_response(basic, conf, &signer)) {
-		PKI_log_err("Cannot sign OCSP response or copy its nonce");
+		ocspd_log_err("Cannot sign OCSP response or copy its nonce");
 		status = OCSP_RESPONSE_STATUS_INTERNALERROR;
 	}
 
@@ -206,137 +232,52 @@ done:
 	return response;
 }
 
-static int write_all(int fd, const unsigned char *data, size_t size)
+static void http_date(char date[32], time_t seconds)
 {
-	while (size) {
-		ssize_t written = PKI_NET_write(fd, data, size);
+	struct tm utc;
 
-		if (written <= 0) return 0;
-		data += written;
-		size -= (size_t)written;
-	}
-	return 1;
+	date[0] = '\0';
+	if (gmtime_r(&seconds, &utc))
+		strftime(date, 32, "%a, %d %b %Y %H:%M:%S GMT", &utc);
 }
 
-int ocspd_resp_send_socket(int connfd, OCSP_RESPONSE *response, OCSPD_CONFIG *conf)
+int ocspd_resp_send_socket(struct connection *conn, OCSP_RESPONSE *response, const OCSPD_CONFIG *conf)
 {
 	unsigned char *der = NULL;
-	char header[1024];
-	char *date = NULL;
-	char *expires = NULL;
-	PKI_TIME *now, *expiry = NULL;
+	char header[512], date[32], expires[32] = "";
 	int success, length, header_length;
-	int result = PKI_ERR;
+	int result = 0;
+	time_t now;
 
-	if (connfd <= 0 || !response) return PKI_ERR;
 	length = i2d_OCSP_RESPONSE(response, &der);
 	if (length <= 0) {
-		PKI_log_err("Cannot encode OCSP response");
+		ocspd_log_err("Cannot encode OCSP response");
 		OPENSSL_free(der);
-		return PKI_ERR;
+		return 0;
 	}
 
 	success = OCSP_response_status(response) == OCSP_RESPONSE_STATUS_SUCCESSFUL;
-	now = PKI_TIME_new(0);
-	if (success) expiry = PKI_TIME_new(conf->response_validity_seconds);
-	if (now) date = PKI_TIME_get_parsed(now);
-	if (expiry) expires = PKI_TIME_get_parsed(expiry);
+	now = time(NULL);
+	http_date(date, now);
+	if (success) http_date(expires, now + conf->response_validity_seconds);
+
 	header_length = snprintf(header, sizeof(header),
-		"HTTP/1.0 200 OK\r\n"
+		"HTTP/%s 200 OK\r\n"
 		"Content-Type: application/ocsp-response\r\n"
 		"Content-Transfer-Encoding: Binary\r\n"
+		"Connection: close\r\n"
 		"Content-Length: %d\r\n"
 		"%s%s%s%s%s%s%s\r\n",
-		length, success ? "" : "Cache-Control: no-store\r\n",
-		date ? "Date: " : "", date ? date : "", date ? "\r\n" : "",
-		expires ? "Expires: " : "", expires ? expires : "", expires ? "\r\n" : "");
+		conf->http_version, length, success ? "" : "Cache-Control: no-store\r\n",
+		*date ? "Date: " : "", date, *date ? "\r\n" : "",
+		*expires ? "Expires: " : "", expires, *expires ? "\r\n" : "");
 
 	if (header_length > 0 && (size_t)header_length < sizeof(header) &&
-	    write_all(connfd, (const unsigned char *)header, (size_t)header_length) &&
-	    write_all(connfd, der, (size_t)length))
-		result = PKI_OK;
-	if (conf->debug)
-		PKI_log_debug("OCSP Response Bytes = %d, HTTP Header Bytes = %d", length, header_length);
+	    ocspd_connection_write(conn, header, (size_t)header_length) &&
+	    ocspd_connection_write(conn, der, (size_t)length))
+		result = 1;
+	ocspd_log_debug("OCSP Response Bytes = %d, HTTP Header Bytes = %d", length, header_length);
 
-	if (date) PKI_Free(date);
-	if (expires) PKI_Free(expires);
-	if (now) PKI_TIME_free(now);
-	if (expiry) PKI_TIME_free(expiry);
 	OPENSSL_free(der);
 	return result;
 }
-
-CA_LIST_ENTRY *OCSPD_CA_ENTRY_find(OCSPD_CONFIG *conf, OCSP_CERTID *cid)
-{
-	if (!conf || !conf->ca_list || !cid) return NULL;
-
-	int elements = PKI_STACK_elements(conf->ca_list);
-	for (int i = 0; i < elements; i++) {
-		CA_LIST_ENTRY *ca = PKI_STACK_get_num(conf->ca_list, i);
-		if (!ca || !ca->issuer_ids) continue;
-
-		for (int j = 0; j < sk_OCSP_CERTID_num(ca->issuer_ids); j++) {
-			OCSP_CERTID *issuer_id = sk_OCSP_CERTID_value(ca->issuer_ids, j);
-
-			/* Match the digest OID and both issuer hashes. */
-			if (OCSP_id_issuer_cmp(issuer_id, cid) == 0) return ca;
-		}
-	}
-
-	return NULL;
-}
-
-X509_REVOKED *OCSPD_REVOKED_find (CA_LIST_ENTRY *ca, ASN1_INTEGER *serial) {
-
-	X509_REVOKED *r = NULL;
-
-	int curr = 0;
-	int start = 0;
-	int cont = 1;
-	int end, cmp_val;
-	int found = 0;
-
-	/* If no entries are in the list, return directly */
-	if( !(ca) || !(ca->crl) || !(ca->crl_list)) return (r);
- 
-	/* Set the end point to the last one */
-	end = sk_X509_REVOKED_num(ca->crl_list) - 1;
-	if( end < 0 ) return (r);
-
-	while( cont == 1 ) {
-		/* We have not found the entry */
-		if( end < start ) break;
-
-		/* Calculate the middle between start and end */
-		curr = (int) ((end - start) / 2) + start;
-
-		/* Get the entry from the stack */
-		r = sk_X509_REVOKED_value(ca->crl_list, curr);
-
-		/* Compare the two serials */
-#if OPENSSL_VERSION_NUMBER >= 0x1010000fL
-		cmp_val = ASN1_INTEGER_cmp(X509_REVOKED_get0_serialNumber(r), serial);
-#else
-		cmp_val = ASN1_INTEGER_cmp(r->serialNumber, serial);
-#endif
-
-		if( cmp_val > 0 ) {
-			end = curr - 1;
-			continue;
-		} else if ( cmp_val < 0 ) {
-			start = curr + 1;
-			continue;
-		} else {
-			/* Entry Found ! */
-			cont = 0;
-			found = 1;
-			break;
-		}
-	}
-	if( found )
-		return (r);
-	else
-		return(NULL);
-
-}
-

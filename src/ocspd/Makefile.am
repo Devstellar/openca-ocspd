@@ -13,9 +13,7 @@ ocspd_SOURCES = \
 	threads.c \
 	request.c \
 	response.c \
-	config.c \
 	crl.c \
-	cache.c \
 	config_toml.c \
 	config_toml.h \
 	tomlc17.c \
@@ -25,6 +23,11 @@ EXTRA_DIST = \
 	includes/*.h \
 	tomlc17.LICENSE
 
-ocspd_CPPFLAGS = -I. $(LIBPKI_CFLAGS)
-ocspd_LDADD = $(LIBPKI_LDLIBS)
+dependency_cflags = @dependency_cflags@
+dependency_libs = @dependency_libs@
+sys_cflags = @sys_cflags@
+sys_ldlibs = @sys_ldlibs@
+
+ocspd_CPPFLAGS = -I. $(dependency_cflags) $(sys_cflags)
+ocspd_LDADD = $(dependency_libs) $(sys_ldlibs)
 

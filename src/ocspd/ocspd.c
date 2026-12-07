@@ -1,224 +1,140 @@
-/* file: src/ocspd/ocspd.c
- * ==================================================================
- * OCSP responder - Massimiliano Pala (madwolf@openca.org)
- * Copyright (c) 2001-2014 The OpenCA Labs.
- * All rights reserved.
- * ==================================================================
+/*
+ * OpenCA OCSPD by Massimiliano Pala and OpenCA Labs.
+ * Copyright (c) 2001-2014. All rights reserved.
  */
 
 #include "general.h"
 #include "config_toml.h"
 
-static char *ocspd_warning = 
-"\n"
-"OpenCA's OCSP Responder - v%s (Build: " OCSPD_BUILD_DATE ")\n"
-"(c) 2002-2018 by Massimiliano Pala and OpenCA Project\n"
-"    OpenCA licensed software\n"
-"\n";
+#include <curl/curl.h>
 
-static char *ocspd_usage[] = {
-"OCSPD - OpenCA OCSP responder daemon\n",
-"(c) 2002-2018 by Massimiliano Pala and OpenCA Project\n",
-"\n",
-"   USAGE: ocspd args\n",
-"\n",
-" -c file         - The configuration file (TOML)\n",
-" --check-config file - Validate a candidate TOML configuration\n",
-" -d              - Daemon, detach from current console\n",
-" -r dir          - Directory where to jail the running process (chroot)\n",
-" -k pwd          - Password protecting the private key (if any)\n",
-" -debug          - Debug mode (exit after the first request)\n",
-" -testmode       - Use test mode (wrong signatures w/ 1st bit flipped\n",
-" -stdout         - Route all logging messages to stdout\n",
-" -v              - Talk alot while doing things\n",
-NULL
-};
+#include <errno.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 
-/* Staic variables */
-char *prgname = "ocspd";
-char *version = VERSION;
+int ocspd_log_level = LOG_NOTICE;
+int ocspd_log_stdout;
 
-OCSPD_CONFIG *ocspd_conf = NULL;
-
-/* Local functions prototypes */
-int  writePid(int pid, char *pidfile);
-void my_exit(int cod, char *txt);
-void mask_signals();
-
-/* Main */
-int main ( int argc, char *argv[] ) {
-
-	int log_level = PKI_LOG_NOTICE;
-	int log_type  = PKI_LOG_TYPE_SYSLOG;
-
-	int verbose   = 0;
-	int debug     = 0;
-	int testmode  = 0;
-
-	int daemon = 0;
-	int badops = 0;
-	int ret = 0;
-
-	char *configfile = NULL;
-	char **pp = NULL;
-
-	int i = 0;
-	pid_t pid = 0;
-	pid_t ppid = 0;
-
-	if (argc > 1 && strcmp(argv[1], "--check-config") == 0) {
-		if (argc == 3 && argv[2][0] != '-')
-			return ocspd_check_config(argv[2]);
-		fprintf(stderr, "Usage: ocspd --check-config FILE\n");
-		return 2;
-	}
-
-	/* Let's init LibPKI */
-	PKI_init_all();
-
-	argv++;
-	argc--;
-
-	while (argc >= 1) 
-	{
-		if (strcmp(*argv,"-c") == 0) 
-		{
-			if (--argc < 1) goto bad;
-			configfile= *(++argv);
-		} else if (strcmp(*argv,"-v") == 0) {
-			log_level=PKI_LOG_INFO;
-			verbose = 1;
-		} else if (strcmp(*argv,"-debug") == 0) {
-			debug=1;
-		} else if (strcmp(*argv,"-testmode") == 0) {
-			testmode=1;
-		} else if (strcmp(*argv,"-d") == 0) {
-			daemon=1;
-		} else if (strcmp(*argv,"-stdout") == 0) {
-			log_type=PKI_LOG_TYPE_STDOUT;
-		} else {
-			badops = 1;
-		};
-
-		argc--;
-		argv++;
-	}
-
-bad:
-	if (badops) 
-	{
-		for (pp = ocspd_usage; pp && *pp; pp++)
-		{
-			fprintf(stderr, "%s", *pp);
-		}
-		goto err;
-	}
-
-	if( daemon == 0 ) {
-		fprintf(stderr, ocspd_warning, VERSION);
-	}
-
-	if(( PKI_log_init (log_type, log_level, NULL,
-			debug, NULL )) == PKI_ERR ) {
-		fprintf(stderr, "OCSPD, can not initiating logs! Aborting!\n\n");
-		exit(1);
-	}
-
-	PKI_log(PKI_LOG_ALWAYS, "OpenCA OCSPD v%s (%s)- starting.", 
-			VERSION, OCSPD_BUILD_DATE);
-
-	if(( ocspd_conf = OCSPD_load_config( configfile )) == NULL ) {
-		my_exit(1, "ERROR::can not load config file!\n");
-	}
-
-	if( debug ) ocspd_conf->debug = 1;
-	if( verbose ) ocspd_conf->verbose = 1;
-	if( testmode ) 
-	{
-		PKI_log(PKI_LOG_ALWAYS, "WARNING: Test Mode Used, All Signatures "
-			"will be INVALID (first bit flipped)");
-		ocspd_conf->testmode = 1;
-	};
-
-
-	/*****************************************************************/
-	/* Main spawn and signal routines */
-
-	if (verbose)
-		PKI_log(PKI_LOG_INFO,"Configuration loaded and parsed");
-
-	if( daemon ) {
-		pid = fork();
-		if( pid == 0 ) {
-			/* Main process, we have to save the pid to the
-			 * pidfile and then exit */
-			writePid( getpid(), ocspd_conf->pidfile );
-		} else if ( pid > 0 ) {
-			/* Nop */
-			goto end;
-		} else {
-			PKI_log_err("Error While spawning child %d", i );
-			goto err;
-		}
-	} else {
-		ppid = getpid();
-		writePid( ppid, ocspd_conf->pidfile );
-	}
-
-	// Mask un-wanted signals
-	mask_signals();
-
-	// Let's now start the threaded server
-	start_threaded_server( ocspd_conf );
-
-	goto end;
-
-
-err:
-	ret = -1;
-	my_exit( -1, "ERROR:General error, please check the logs");
-
-end:
-
-	return ret;
-}
-
-int writePid ( int pid, char *pidfile ) {
-	FILE *fd;
-
-	if( !pidfile ) {
-		PKI_log_err ("No Pidfile specified, using %s",
-					OCSPD_DEF_PIDFILE );
-		pidfile = OCSPD_DEF_PIDFILE;
-	}
-
-	if( (fd = fopen( pidfile, "w" )) <= 0 ) {
-		PKI_log_err ("Cannot open pidfile (%s - %s)", 
-			pidfile, strerror(errno) );
-		return(0);
-	}
-
-	fprintf( fd, "%d", (int) getpid());
-	fclose( fd );
-
-	return(1);
-}
-
-void mask_signals()
+void ocspd_log(int level, const char *format, ...)
 {
-	struct sigaction sa;
+	va_list args;
 
-	sa.sa_handler = SIG_IGN;
-	sa.sa_flags = 0;
-
-	if (sigaction(SIGPIPE, &sa, 0) == -1)
-	{
-		PKI_log(PKI_LOG_ERR, "Can not mask SIGPIPE, aborting!\n\n");
-		exit(1);
+	if (level > ocspd_log_level) return;
+	va_start(args, format);
+	if (ocspd_log_stdout) {
+		flockfile(stdout);
+		vfprintf(stdout, format, args);
+		fputc('\n', stdout);
+		fflush(stdout);
+		funlockfile(stdout);
+	} else {
+		vsyslog(level, format, args);
 	}
+	va_end(args);
 }
 
-void my_exit(int cod, char *txt) {
-	PKI_log(PKI_LOG_ERR, "%s - %s (exit with %d)\n\n", prgname, txt, cod );
-	exit(cod);
+static int write_pidfile(const char *path)
+{
+	FILE *file = fopen(path, "w");
+
+	if (file) {
+		int result = fprintf(file, "%ld\n", (long)getpid());
+		if (fclose(file) == 0 && result > 0) return 1;
+	}
+	ocspd_log_err("Cannot write pidfile %s: %s", path, strerror(errno));
+	return 0;
+}
+
+static void usage(FILE *output)
+{
+	fprintf(output, "Usage: ocspd [-c FILE] [-d] [-v] [-stdout] [-debug] [-testmode]\n"
+			"       ocspd --check-config FILE\n");
+}
+
+int main(int argc, char **argv)
+{
+	const char *configfile = getenv("OCSPD_CONF");
+	struct sigaction action = { .sa_handler = SIG_IGN };
+	OCSPD_CONFIG *conf;
+	int verbose = 0, debug = 0, testmode = 0, daemon = 0;
+	int ready[2] = {-1, -1};
+
+	if (argc == 3 && strcmp(argv[1], "--check-config") == 0 && argv[2][0] != '-')
+		return ocspd_check_config(argv[2]);
+
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) configfile = argv[++i];
+		else if (strcmp(argv[i], "-v") == 0) verbose = 1;
+		else if (strcmp(argv[i], "-debug") == 0) debug = 1;
+		else if (strcmp(argv[i], "-testmode") == 0) testmode = 1;
+		else if (strcmp(argv[i], "-stdout") == 0) ocspd_log_stdout = 1;
+		else if (strcmp(argv[i], "-d") == 0) daemon = 1;
+		else if (strcmp(argv[i], "--help") == 0) {
+			usage(stdout);
+			return 0;
+		} else {
+			usage(stderr);
+			return 2;
+		}
+	}
+
+	ocspd_log_level = debug ? LOG_DEBUG : verbose ? LOG_INFO : LOG_NOTICE;
+	openlog("ocspd", LOG_PID, LOG_USER);
+	sigemptyset(&action.sa_mask);
+	if (sigaction(SIGPIPE, &action, NULL) < 0) {
+		ocspd_log_err("Cannot ignore SIGPIPE: %s", strerror(errno));
+		return 1;
+	}
+	if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+		ocspd_log_err("Cannot initialize the CRL download client");
+		return 1;
+	}
+
+	ocspd_log(LOG_NOTICE, "%s (%s)- starting.", OCSPD_VERSION_TEXT, OCSPD_BUILD_DATE);
+	conf = ocspd_load_toml_config(configfile ? configfile : OCSPD_DEF_CONFIG_FILE);
+	if (!conf) return 1;
+	conf->verbose = verbose || debug;
+	conf->debug = debug;
+	conf->testmode = testmode;
+	if (testmode) ocspd_log(LOG_WARNING, "Test mode enabled: response signatures will be invalid");
+
+	conf->listenfd = ocspd_listen(conf);
+	if (conf->listenfd < 0) goto fail;
+
+	if (daemon) {
+		pid_t child;
+		if (pipe(ready) < 0) goto fail;
+		child = fork();
+		if (child < 0) goto fail;
+		if (child > 0) {
+			char started;
+			ssize_t result;
+
+			close(ready[1]);
+			do {
+				result = read(ready[0], &started, 1);
+			} while (result < 0 && errno == EINTR);
+			close(ready[0]);
+			return result == 1 && started == '1' ? 0 : 1;
+		}
+		close(ready[0]);
+		ready[0] = -1;
+	}
+
+	if (!write_pidfile(conf->pidfile ? conf->pidfile : OCSPD_DEF_PIDFILE) && daemon)
+		goto fail;
+	if (!ocspd_drop_privileges(conf)) goto fail;
+
+	return ocspd_run(conf, ready[1]) ? 0 : 1;
+
+fail:
+	if (ready[0] >= 0) close(ready[0]);
+	if (ready[1] >= 0) close(ready[1]);
+	if (conf->listenfd >= 0) close(conf->listenfd);
+	ocspd_free_config(conf);
+	return 1;
 }

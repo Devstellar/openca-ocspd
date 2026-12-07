@@ -16,53 +16,32 @@ example of a configuration file and a way to start and make request to the
 responded can be found into the etc/ directory.
 
 To get a full list of the supported command-line options simply call the
-openca-ocspd program with '-h' as an argument:
+ocspd program with '--help' as an argument:
 
-	$ openca-ocspd -h
+	$ ocspd --help
 
 
 2. INSTALL
 ==========
 
-Since v2.0.0+ , the OCSPD server requires the LibPKI package to be installed.
-You can download the latest package from any of our servers, more information
-about the LibPKI software can be found here:
+Build requirements are a C compiler, pkg-config, OpenSSL 3.0 or newer, and
+libcurl 7.81 or newer. libcurl handles CRL downloads over HTTP and HTTPS.
+Python 3 is used by the optional XML-to-TOML converter.
 
-   https://www.openca.org/projects/libpki/
+    ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var
+    make
+    make install
 
-Please Read the Online install documentation on wiki pages for both the LibPKI
-and the OCSPD packages at:
+Set PKG_CONFIG_PATH if the OpenSSL or libcurl pkg-config files are outside
+the default search path.
 
-   https://www.openca.org/wiki/index.php/LibPKI
-   https://www.openca.org/wiki/index.php/OCSP_Daemon
+3. Configuration
+================
 
-NOTE: v3.1.2+ requires LibPKI v0.8.9+
-
-3. Provided files
-=================
-
-In the $prefix/etc/ocspd directory you'll find some example files for simple
-configuration of the responder. All options are, I guess, self-explicative
-and very easy to understand.
-
-In particular, since the OCSP server (v2.0.0+) is based on LibPKI, you will
-find:
-
-o $prefix/etc/ocspd/pki - the directory where all the configurations for the
-  OCSPD token(s) are kept. You can add/configure new tokens in the token.d
-  directory. Keep in mind that tokens are identified by name (not file name).
-
-o $prefix/etc/ocspd/ca.d - the directory which carries all the configuration
-  files for the supported CAs. Each file carries the information about a
-  CA the responder will provide responses for.
-
-o $prefix/etc/ocspd/private - the directory with the private key of the OCSP
-  server. You can change this by editing the token configuration in token.d.
-
-o $prefix/etc/ocspd/certs - the directory with the certificates related to the
-  OCSP server's tokens. You can change this by editing the token configuration
-  in the token.d/ directory.
-
+With the paths above, the default configuration is /etc/ocspd/ocspd.toml.
+The installer preserves an existing TOML or XML configuration. Use
+docs/toml-migration.md to convert an older installation and validate the TOML
+before switching the service.
 
 4. OCSP Responder certificate
 =============================
@@ -74,31 +53,10 @@ certificate MUST contain the "OCSPSigning" extension in the extendedKeyUsage
 extension: if requested you'll need to define a new extension file on the ca
 (conf/openssl/extfiles) for the OCSP certificate profile.
 
-We provide a script which will generate a new keypair and request in the
-bin/ directory. Please use the provided script and send the generated request
-file to your CA in order to get the OCSP certificate. To do so, use:
-
-   $ cd PREFIX
-   $ sudo bin/ocspd-genreq.sh
-
-this will generate the key in the etc/ocspd/private/ directory and the
-request in the etc/ocspd/ one. Once the certificate is installed properly
-(follow the instructions provided by the script), you can start/stop the
-server by using the etc/init.d/ocspd script:
-
-   $ PREFIX/etc/init.d/ocspd start
-
-and
-
-   $ PREFIX/etc/init.d/ocspd stop
-
-You can also activate extra debugging information, by using the start-debug
-startup option as follows:
-
-   $ PREFIX/etc/init.d/ocspd start-debug
-
-This will activate a lot of debugging messages that might help you when more
-info is required (e.g., an unknown error).
+The installed ocspd-genreq.sh script uses OpenSSL to create a private key and
+a certificate request under the configured sysconfdir. For an existing
+installation, use your service manager to start or restart OCSPD and pass the
+TOML configuration with -c if you use a custom path.
 
 In order to force CRL reloading for the configured CAs, use the following:
 

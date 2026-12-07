@@ -1,316 +1,84 @@
-/* ===========================================================
- * OpenCA OCSPD Server - src/core.c
- * (c) 2001-2014 by Massimiliano Pala and OpenCA Labs
- * All Rights Reserved
- * ===========================================================
- * OpenCA Licensed Software
- * ===========================================================
+/*
+ * OCSP responder by Massimiliano Pala, OpenCA project.
+ * Copyright (c) 2001 The OpenCA Project. All rights reserved.
  */
 
-// This include fixes VSCode/Intellisense
-#define _GNU_SOURCE
-
 #include "general.h"
-#include "threads.h"
-#include "crl.h"
 
-extern OCSPD_CONFIG *ocspd_conf;
+#include <errno.h>
+#include <grp.h>
+#include <netdb.h>
+#include <pwd.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
-/* Local Functions */
-void handle_sigabrt ( int i );
-
-/* Function Bodies */
-
-int start_threaded_server ( OCSPD_CONFIG * ocspd_conf )
+int ocspd_listen(const OCSPD_CONFIG *conf)
 {
-	int i = 0;
-	int rv = 0;
+	struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
+	struct addrinfo *addresses;
+	int fd = -1;
+	int error;
 
-	struct sockaddr_in cliaddr;
-	socklen_t cliaddrlen;
-
-
-	// Just print a nice log message when exits
-	atexit(close_server);
-
-	if (ocspd_conf->token && !ocspd_conf->loaded_signers) {
-
-		if( PKI_TOKEN_init(ocspd_conf->token, 
-				ocspd_conf->token_config_dir, ocspd_conf->token_name)
-								== PKI_ERR)
-		{
-			PKI_log_err( "Can not load default token (%s/%s)",
-				ocspd_conf->cnf_filename, ocspd_conf->token_name );
-			exit(1);
-		}
-
-		PKI_TOKEN_cred_set_cb ( ocspd_conf->token, NULL, NULL);
-
-		if (PKI_TOKEN_login ( ocspd_conf->token ) != PKI_OK)
-		{
-			PKI_log_debug("Can not login into token!");
-			exit(1);
-		}
-
-		rv = PKI_TOKEN_check(ocspd_conf->token);
-		if (rv & (PKI_TOKEN_STATUS_KEYPAIR_CHECK_ERR   |
-				  PKI_TOKEN_STATUS_KEYPAIR_MISSING_ERR |
-				  PKI_TOKEN_STATUS_CERT_MISSING_ERR    |
-				  PKI_TOKEN_STATUS_CACERT_MISSING_ERR    )) {
-
-			if (rv & (PKI_TOKEN_STATUS_KEYPAIR_MISSING_ERR | 
-					  PKI_TOKEN_STATUS_KEYPAIR_MISSING_ERR)) {
-				PKI_ERROR(PKI_ERR_TOKEN_KEYPAIR_LOAD, NULL);
-			}
-
-			if (rv & PKI_TOKEN_STATUS_CERT_MISSING_ERR)
-				PKI_ERROR(PKI_ERR_TOKEN_CERT_LOAD, NULL);
-
-			if (rv & PKI_TOKEN_STATUS_CACERT_MISSING_ERR)
-				PKI_ERROR(PKI_ERR_TOKEN_CACERT_LOAD, NULL);
-
-			PKI_log_err("Token Configuration Fatal Error (%d)", rv);
-			exit(rv);
-		}
+	error = getaddrinfo(conf->listen_host, conf->listen_port, &hints, &addresses);
+	if (error != 0) {
+		ocspd_log_err("Cannot resolve listen address %s:%s: %s",
+			      conf->listen_host, conf->listen_port, gai_strerror(error));
+		return -1;
 	}
 
-	/* Initialize all the tokens configured for the single CA entries */
-	for (i = 0; i < PKI_STACK_elements(ocspd_conf->ca_list); i++)
-	{
-		CA_LIST_ENTRY *ca = NULL;
+	for (struct addrinfo *addr = addresses; addr; addr = addr->ai_next) {
+		int reuse = 1;
 
-		if ((ca = PKI_STACK_get_num( ocspd_conf->ca_list, i )) == NULL)
-			continue;
+		fd = socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
+		if (fd < 0) continue;
+		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+		if (bind(fd, addr->ai_addr, addr->ai_addrlen) == 0 &&
+		    listen(fd, SOMAXCONN) == 0)
+			break;
 
-		if (ca->token_name == NULL || ca->token_borrowed)
-			continue;
-
-		if ((ca->token = PKI_TOKEN_new_null()) == NULL)
-		{
-			PKI_ERROR(PKI_ERR_MEMORY_ALLOC, NULL);
-			exit (1);
-		}
-
-		PKI_TOKEN_cred_set_cb ( ocspd_conf->token, NULL, NULL);
-
-		rv = PKI_TOKEN_init(ca->token, ca->token_config_dir, ca->token_name);
-		if (rv != PKI_OK)
-		{
-			PKI_ERROR(rv, NULL);
-			PKI_log_err ( "Can not load token %s for CA %s (%s)",
-				ca->token_name, ca->ca_id, ca->token_config_dir );
-			exit (rv);
-		}
-
-		rv = PKI_TOKEN_login(ca->token);
-		if (rv != PKI_OK)
-		{
-			PKI_log_err("Can not login into token (%s)!", ca->ca_id);
-			exit(rv);
-		}
-
-		rv = PKI_TOKEN_check(ca->token);
-		if (rv & (PKI_TOKEN_STATUS_KEYPAIR_CHECK_ERR   |
-				  PKI_TOKEN_STATUS_KEYPAIR_MISSING_ERR |
-				  PKI_TOKEN_STATUS_CERT_MISSING_ERR    |
-				  PKI_TOKEN_STATUS_CACERT_MISSING_ERR    )) {
-
-			if (rv & (PKI_TOKEN_STATUS_KEYPAIR_MISSING_ERR | 
-					  PKI_TOKEN_STATUS_KEYPAIR_MISSING_ERR)) {
-				PKI_ERROR(PKI_ERR_TOKEN_KEYPAIR_LOAD, NULL);
-			}
-
-			if (rv & PKI_TOKEN_STATUS_CERT_MISSING_ERR)
-				PKI_ERROR(PKI_ERR_TOKEN_CERT_LOAD, NULL);
-
-			if (rv & PKI_TOKEN_STATUS_CACERT_MISSING_ERR)
-				PKI_ERROR(PKI_ERR_TOKEN_CACERT_LOAD, NULL);
-
-			PKI_log_err("Token Configuration Fatal Error (%d)", rv);
-			exit(rv);
-		}
-
+		error = errno;
+		close(fd);
+		fd = -1;
 	}
-
-	if((ocspd_conf->listenfd = PKI_NET_listen (ocspd_conf->bindUrl->addr,
-					ocspd_conf->bindUrl->port, PKI_NET_SOCK_STREAM )) == PKI_ERR ) {
-		PKI_log_err ("Can not bind to [%s],[%d]",
-			ocspd_conf->bindUrl->addr, ocspd_conf->bindUrl->port);
-		exit(101);
-	}
-
-	// Now Chroot the application
-	if ((ocspd_conf->chroot_dir) && (set_chroot( ocspd_conf ) < 1))
-	{
-		PKI_log_err ("Can not chroot, exiting!");
-		exit(204);
-	}
-
-	// Set privileges
-	if (set_privileges(ocspd_conf) < 1)
-	{
-		if (ocspd_conf->chroot_dir != NULL)
-		{
-			PKI_log(PKI_LOG_ALWAYS, "SECURITY:: Can not drop privileges! [203]");
-			PKI_log(PKI_LOG_ALWAYS, "SECURITY:: Continuing because chrooted");
-		}
-		else
-		{
-			PKI_log(PKI_LOG_ALWAYS, "SECURITY:: Can not drop privileges! [204]");
-			PKI_log(PKI_LOG_ALWAYS, "SECURITY:: Check User/Group in config file!");
-			exit(204);
-		}
-	}
-
-	if((ocspd_conf->threads_list = calloc ( (size_t) ocspd_conf->nthreads, 
-					sizeof(Thread))) == NULL )
-	{
-		PKI_log_err ("Memory allocation failed");
-		exit(79);
-	}
-
-	if (ocspd_start_crl_maintenance(ocspd_conf) != PKI_OK) exit(1);
-
-	// Creates the Threads
-	for (i = 0; i < ocspd_conf->nthreads; i++)
-	{
-		if (thread_make(i) != 0)
-		{
-			PKI_log_err ("Can not create thread (%d)\n", i );
-			exit(80);
-		}
-	}
-
-	// Just print a nice log message when killed
-	signal(SIGTERM, handle_sigterm );
-	signal(SIGABRT, handle_sigabrt );
-
-	cliaddrlen = sizeof( cliaddr );
-	for ( ; ; ) 
-	{
-		// Acquires the Mutex for handling the ocspd_conf->connfd
-		PKI_MUTEX_acquire ( &ocspd_conf->mutexes[CLIFD_MUTEX] );
-		if ((ocspd_conf->connfd = PKI_NET_accept(ocspd_conf->listenfd, 0)) == -1)
-		{
-			// Provides some information about the error
-			if (ocspd_conf->verbose || ocspd_conf->debug)
-			{
-				char err_str[512];
-				PKI_log_err("Network Error [%d::%s]", errno,
-						strerror_r(errno, err_str, sizeof(err_str)));
-			}
-
-			// Returns the connfd MUTEX and restart from the top of the cycle
-			PKI_MUTEX_release(&ocspd_conf->mutexes[CLIFD_MUTEX]);
-			continue;
-		}
-
-		// Some debugging information
-		if (ocspd_conf->debug)
-		{
-			if (getpeername(ocspd_conf->connfd, (struct sockaddr*)&cliaddr, &cliaddrlen) == -1)
-			{
-				char err_str[512];
-				PKI_log_err("Network Error [%d::%s] in getpeername", errno,
-					strerror_r(errno, err_str, sizeof(err_str)));
-			}
-
-			PKI_log(PKI_LOG_INFO, "Connection from [%s]",
-	 			inet_ntoa(cliaddr.sin_addr));
-		}
-
-		// Communicate that there is a good socket waiting for a thread to pickup
-		PKI_COND_broadcast ( &ocspd_conf->condVars[CLIFD_COND] );
-		PKI_MUTEX_release ( &ocspd_conf->mutexes[CLIFD_MUTEX] );
-
-		// Waits for a thread to successfully pickup the socket
-		PKI_MUTEX_acquire ( &ocspd_conf->mutexes[SRVFD_MUTEX] );
-		while (ocspd_conf->connfd > 2)
-		{
-			PKI_COND_wait ( &ocspd_conf->condVars[SRVFD_COND],
-				&ocspd_conf->mutexes[SRVFD_MUTEX] );
-		}
-		PKI_MUTEX_release ( &ocspd_conf->mutexes[SRVFD_MUTEX] );
-	}
-
-	return(0);
+	freeaddrinfo(addresses);
+	if (fd < 0)
+		ocspd_log_err("Cannot bind to %s:%s: %s", conf->listen_host, conf->listen_port,
+			      error ? strerror(error) : "could not create listening socket");
+	return fd;
 }
 
-void handle_sigterm ( int i ) {
-	if( ocspd_conf->verbose ) {
-		PKI_log (PKI_LOG_INFO,"SIGTERM::Received TERM signal");
-	}
-	exit(0);
-	return;
-}
+int ocspd_drop_privileges(const OCSPD_CONFIG *conf)
+{
+	const struct passwd *account = getpwnam(conf->user);
+	uid_t uid;
+	const struct group *group;
+	gid_t gid;
 
-void handle_sigabrt ( int i ) {
-
-	PKI_log_err("SIGABRT::received - should not happen,");
-	PKI_log_err("SIGABRT::please enable strict locking.");
-	PKI_log_err("ERROR::SIGABRT::Fatal Error, aborting server!");
-
-	return;
-}
-
-void close_server ( void ) {
-	PKI_log (PKI_LOG_NOTICE, "Exiting, Glad to serve you, Master!");
-	return;
-}
-
-int set_privileges( OCSPD_CONFIG *conf ) {
-
-	struct passwd *pw = NULL;
-	struct group *gr = NULL;
-
-	if( (gr = getgrnam( conf->group ) ) == NULL ) {
-		PKI_log_err("Cannot find group %s", conf->group);
+	if (!account) {
+		ocspd_log_err("Cannot find user %s", conf->user);
 		return 0;
 	}
-	
-	if( (pw = getpwnam( conf->user ) ) == NULL ) {
-		PKI_log_err ("Cannot find user %s", conf->user);
+	uid = account->pw_uid;
+
+	group = getgrnam(conf->group);
+	if (!group) {
+		ocspd_log_err("Cannot find group %s", conf->group);
 		return 0;
 	}
+	gid = group->gr_gid;
 
-	if (setgid (gr->gr_gid) == -1) {
-		PKI_log_err ("Error setting group %d (%s)", 
-			gr->gr_gid, conf->group);
-		return 0;
-	}
-
-	if (setuid (pw->pw_uid) == -1) {
-		PKI_log_err("Error setting user %d (%s)", 
-						pw->pw_uid, conf->user );
-		return 0;
-	}
-
+	/* Resolve groups before entering the jail or dropping root privileges. */
+	if (geteuid() == 0 && initgroups(conf->user, gid) < 0)
+		goto fail;
+	if (conf->chroot_dir &&
+	    (chroot(conf->chroot_dir) < 0 || chdir("/") < 0))
+		goto fail;
+	if (setgid(gid) < 0 || setuid(uid) < 0)
+		goto fail;
 	return 1;
-}
 
-int set_chroot( OCSPD_CONFIG *conf ) {
-
-	if( (!conf) || (!conf->chroot_dir))
-		return(1);
-
-	/* Now chroot the running process before starting the server */
-	if( chdir ( conf->chroot_dir ) != 0 ) {
-		/* Error in changing to working directory */
-		PKI_log_err ("SECURITY::CHROOT::ERROR [%s]", strerror(errno));
-		perror(NULL);
-		return(0);
-	}
-
-	if( chroot( conf->chroot_dir ) != 0 ) {
-		/* Error chrooting the process */
-		PKI_log_err ("SECURITY::CHROOT::ERROR [%s]", strerror(errno));
-		perror(NULL);
-		return(0);
-	}
-
-	PKI_log(PKI_LOG_INFO,"SECURITY::CHROOT::Completed [%s]",
-		conf->chroot_dir );
-
-	/* Ok, chdir and chroot! */
-	return(1);
+fail:
+	ocspd_log_err("Cannot apply configured user, group or chroot: %s", strerror(errno));
+	return 0;
 }

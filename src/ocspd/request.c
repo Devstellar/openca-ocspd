@@ -1,75 +1,243 @@
-/* file: src/ocspd/ocsp_request.c
- *
- * OpenCA OCSPD - Massimiliano Pala <madwolf@openca.org>
- * Copyright (c) 2001-2018 by Massimiliano Pala and OpenCA Labs
- * All Rights Reserved
+/*
+ * OpenCA OCSPD by Massimiliano Pala and OpenCA Labs.
+ * Copyright (c) 2001-2018. All rights reserved.
  */
 
 #include "general.h"
 
+#include <ctype.h>
+#include <errno.h>
 #include <limits.h>
+#include <poll.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
 
-static OCSP_REQUEST *decode_request(const PKI_MEM *payload)
+#define HTTP_HEADER_LIMIT 16384
+
+int ocspd_connection_init(struct connection *conn, int fd, unsigned int timeout)
 {
-	const unsigned char *cursor;
+	conn->fd = fd;
+	if (clock_gettime(CLOCK_MONOTONIC, &conn->deadline) != 0) return 0;
+	conn->deadline.tv_sec += timeout;
+	return 1;
+}
+
+static int wait_for_socket(const struct connection *conn, short events)
+{
+	struct pollfd fd = { .fd = conn->fd, .events = events };
+
+	for (;;) {
+		struct timespec now;
+		int64_t remaining;
+		int result;
+
+		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
+		remaining = ((int64_t)conn->deadline.tv_sec - now.tv_sec) * 1000 +
+			(conn->deadline.tv_nsec - now.tv_nsec) / 1000000;
+		if (remaining <= 0) return 0;
+		result = poll(&fd, 1, remaining > INT_MAX ? INT_MAX : (int)remaining);
+		if (result > 0) return (fd.revents & (events | POLLHUP)) != 0;
+		if (result == 0 || errno != EINTR) return 0;
+	}
+}
+
+ssize_t ocspd_connection_read(struct connection *conn, void *data, size_t size)
+{
+	while (wait_for_socket(conn, POLLIN)) {
+		ssize_t result = recv(conn->fd, data, size, MSG_DONTWAIT);
+		if (result >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+			return result;
+	}
+	return -1;
+}
+
+int ocspd_connection_write(struct connection *conn, const void *data, size_t size)
+{
+	const unsigned char *cursor = data;
+
+	while (size) {
+		ssize_t sent;
+
+		if (!wait_for_socket(conn, POLLOUT)) return 0;
+		sent = send(conn->fd, cursor, size, MSG_DONTWAIT);
+		if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+			continue;
+		if (sent <= 0) return 0;
+		cursor += sent;
+		size -= (size_t)sent;
+	}
+	return 1;
+}
+
+static OCSP_REQUEST *decode_der(const unsigned char *data, size_t size)
+{
+	const unsigned char *cursor = data;
 	OCSP_REQUEST *request;
 
-	if (!payload || !payload->data || !payload->size || payload->size > LONG_MAX)
-		return NULL;
-
-	cursor = payload->data;
-	request = d2i_OCSP_REQUEST(NULL, &cursor, (long)payload->size);
-	if (request && cursor != payload->data + payload->size) {
+	if (!size || size > LONG_MAX) return NULL;
+	request = d2i_OCSP_REQUEST(NULL, &cursor, (long)size);
+	if (request && cursor != data + size) {
 		OCSP_REQUEST_free(request);
 		return NULL;
 	}
 	return request;
 }
 
-static OCSP_REQUEST *decode_get(const char *path)
+static int hex_value(unsigned char c)
 {
-	const char *encoded;
-	PKI_MEM *data;
-	OCSP_REQUEST *request = NULL;
-
-	if (!path) return NULL;
-	encoded = strrchr(path, '/');
-	encoded = encoded ? encoded + 1 : path;
-	if (!*encoded) return NULL;
-
-	data = PKI_MEM_new_data(strlen(encoded), (const unsigned char *)encoded);
-	if (!data) return NULL;
-
-	if (PKI_MEM_decode(data, PKI_DATA_FORMAT_URL, 0) == PKI_OK &&
-	    PKI_MEM_decode(data, PKI_DATA_FORMAT_B64, 0) == PKI_OK)
-		request = decode_request(data);
-
-	PKI_MEM_free(data);
-	return request;
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	return -1;
 }
 
-OCSP_REQUEST *ocspd_req_get_socket(int connfd, OCSPD_CONFIG *conf)
+static OCSP_REQUEST *decode_get(const char *target, size_t max_request)
 {
-	PKI_SOCKET socket = {0};
-	PKI_HTTP *message;
+	const char *encoded = strrchr(target, '/');
+	unsigned char text[HTTP_HEADER_LIMIT + 4];
+	unsigned char der[HTTP_HEADER_LIMIT];
+	size_t length = 0, padding = 0;
+	int decoded;
+
+	/* The request delimiter is the last unescaped slash. */
+	for (const char *p = encoded ? encoded + 1 : target; *p; p++) {
+		unsigned char c = (unsigned char)*p;
+
+		if (c == '%') {
+			int high, low;
+
+			if (!p[1] || !p[2]) return NULL;
+			high = hex_value((unsigned char)p[1]);
+			low = hex_value((unsigned char)p[2]);
+			if (high < 0 || low < 0) return NULL;
+			c = (unsigned char)(high * 16 + low);
+			p += 2;
+		}
+		if (c == '=') {
+			if (++padding > 2) return NULL;
+		} else if (padding || !(isalnum(c) || c == '+' || c == '/'))
+			return NULL;
+
+		text[length++] = c;
+	}
+	if (!length || length % 4 == 1 || (padding && length % 4))
+		return NULL;
+	while (length % 4) {
+		text[length++] = '=';
+		padding++;
+	}
+	decoded = EVP_DecodeBlock(der, text, (int)length);
+	if (decoded < 0 || (size_t)decoded < padding || (size_t)decoded - padding > max_request)
+		return NULL;
+	return decode_der(der, (size_t)decoded - padding);
+}
+
+static int parse_length(const char *value, size_t max_request, size_t *length)
+{
+	size_t result = 0;
+
+	while (*value == ' ' || *value == '\t') value++;
+	if (!isdigit((unsigned char)*value)) return 0;
+	while (isdigit((unsigned char)*value)) {
+		size_t digit = (size_t)(*value++ - '0');
+
+		if (digit > max_request || result > (max_request - digit) / 10) return 0;
+		result = result * 10 + digit;
+	}
+	while (*value == ' ' || *value == '\t') value++;
+	if (*value) return 0;
+	*length = result;
+	return 1;
+}
+
+static int parse_headers(char *line, size_t max_request, size_t *length)
+{
+	int found_length = 0;
+
+	while (*line) {
+		char *end = strstr(line, "\r\n");
+		char *colon;
+
+		if (!end) return 0;
+		*end = '\0';
+		colon = strchr(line, ':');
+		if (!colon || colon == line) return 0;
+		for (char *p = line; p < colon; p++) {
+			if (!(isalnum((unsigned char)*p) || strchr("!#$%&'*+-.^_`|~", *p)))
+				return 0;
+		}
+
+		*colon = '\0';
+		if (strcasecmp(line, "Transfer-Encoding") == 0) return 0;
+		if (strcasecmp(line, "Content-Length") == 0) {
+			if (found_length || !parse_length(colon + 1, max_request, length)) return 0;
+			found_length = 1;
+		}
+		line = end + 2;
+	}
+	return 1;
+}
+
+OCSP_REQUEST *ocspd_req_get_socket(struct connection *conn, const OCSPD_CONFIG *conf)
+{
+	char buffer[HTTP_HEADER_LIMIT + 1];
+	size_t used = 0, length = 0, buffered;
+	char *headers_end = NULL, *first_line_end, *target, *version;
+	unsigned char *body;
 	OCSP_REQUEST *request = NULL;
 
-	if (connfd <= 0) return NULL;
+	while (!headers_end && used < HTTP_HEADER_LIMIT) {
+		ssize_t count = ocspd_connection_read(conn, buffer + used, HTTP_HEADER_LIMIT - used);
 
-	PKI_SOCKET_set_fd(&socket, connfd);
-	message = PKI_HTTP_get_message(&socket, (int)conf->max_timeout_secs, (size_t)conf->max_req_size);
-	if (!message) {
-		PKI_log_err("Network Error while reading Request!");
+		if (count <= 0) return NULL;
+		used += (size_t)count;
+		buffer[used] = '\0';
+		headers_end = strstr(buffer, "\r\n\r\n");
+	}
+	if (!headers_end) return NULL;
+	buffered = used - (size_t)(headers_end + 4 - buffer);
+	/* End the header list without modifying the already-read body. */
+	headers_end[2] = '\0';
+
+	first_line_end = strstr(buffer, "\r\n");
+	if (!first_line_end) return NULL;
+	*first_line_end = '\0';
+	target = strchr(buffer, ' ');
+	if (!target) return NULL;
+	*target++ = '\0';
+	version = strchr(target, ' ');
+	if (!version || target == version) return NULL;
+	*version++ = '\0';
+
+	if ((strcmp(version, "HTTP/1.0") && strcmp(version, "HTTP/1.1")) ||
+	    !parse_headers(first_line_end + 2, conf->max_req_size, &length))
 		return NULL;
+	for (const unsigned char *p = (const unsigned char *)target; *p; p++) {
+		if (*p <= 32 || *p == 127) return NULL;
 	}
 
-	if (message->method == PKI_HTTP_METHOD_GET)
-		request = decode_get(message->path);
-	else if (message->method == PKI_HTTP_METHOD_POST)
-		request = decode_request(message->body);
-	else
-		PKI_log_err("HTTP method not supported [Method: %d]", message->method);
+	if (strcmp(buffer, "GET") == 0 && length == 0)
+		return decode_get(target, conf->max_req_size);
+	if (strcmp(buffer, "POST") != 0 || !length)
+		return NULL;
 
-	PKI_HTTP_free(message);
+	if (buffered >= length)
+		return decode_der((const unsigned char *)headers_end + 4, length);
+
+	body = malloc(length);
+	if (!body) return NULL;
+	memcpy(body, headers_end + 4, buffered);
+	while (buffered < length) {
+		ssize_t count = ocspd_connection_read(conn, body + buffered, length - buffered);
+		if (count <= 0) goto done;
+		buffered += (size_t)count;
+	}
+	request = decode_der(body, length);
+
+done:
+	free(body);
 	return request;
 }
