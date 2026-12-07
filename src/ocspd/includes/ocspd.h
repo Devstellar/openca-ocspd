@@ -29,6 +29,3 @@
 #else
 #define OCSPD_DEF_CONFIG	"/etc/ocspd.xml"
 #endif
-
-#define OCSPD_DEF_PIDFILE	"/var/run/ocspd.pid"
-

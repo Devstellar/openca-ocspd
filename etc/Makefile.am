@@ -4,9 +4,9 @@ TOP = ..
 
 CHMOD = @CHMOD@
 
-etc_prefix		= $(DESTDIR)${exec_prefix}/etc
+etc_prefix		= $(DESTDIR)$(sysconfdir)
 lib_prefix		= $(DESTDIR)@libdir@
-var_prefix		= $(DESTDIR)${exec_prefix}/var
+var_prefix		= $(DESTDIR)$(localstatedir)
 doc_prefix		= $(DESTDIR)${datadir}/openca-prqpd
 
 EXTRA_DIST = ocspd.xml.in ocspd.in ca.d/*.xml
