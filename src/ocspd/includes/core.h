@@ -18,10 +18,8 @@
 
 int start_threaded_server ( OCSPD_CONFIG * ocspd_conf );
 
-int set_alrm_handler( void );
 void close_server ( void );
 void handle_sigterm ( int i );
-void handle_sighup ( int i );
 
 int set_privileges( OCSPD_CONFIG *conf );
 int set_chroot( OCSPD_CONFIG *conf );

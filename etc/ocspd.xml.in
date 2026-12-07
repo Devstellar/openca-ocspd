@@ -21,7 +21,7 @@
       <pki:crlAutoReload>3600</pki:crlAutoReload>
       <!-- Reload Expired CRLs -->
       <pki:crlReloadExpired>yes</pki:crlReloadExpired>
-      <!-- Check CRLs validity every x seconds -->
+      <!-- Check for unavailable or expired CRLs every x seconds -->
       <pki:crlCheckValidity>600</pki:crlCheckValidity>
    </pki:general>
    <!-- Security Related Configurations -->

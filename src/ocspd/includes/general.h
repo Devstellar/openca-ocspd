@@ -52,15 +52,6 @@
 
 #define OCSP_DEFAULT_HTTP_PROTO		"1.1"
 
-#define CRL_DEF_CHECK_INTERVAL	15
-
-#define CRL_OK			1
-#define	CRL_NOT_YET_VALID	2
-#define	CRL_EXPIRED		3
-#define	CRL_ERROR_NEXT_UPDATE	4
-#define	CRL_ERROR_LAST_UPDATE	5
-#define CRL_ERROR_UNKNOWN	10
-
 #define OCSPD_SRV_OK	0
 #define OCSPD_SRV_ERR	-1
 
@@ -126,16 +117,6 @@ typedef struct ca_list_st {
 
 	/* Pointer to the list of CRLs entries */
 	STACK_OF(X509_REVOKED) *crl_list;
-
-	/* X509 nextUpdate and lastUpdate */
-	PKI_TIME *nextUpdate;
-	PKI_TIME *lastUpdate;
-
-	/* Options for auto reloading of CRL upon expiration */
-	int crl_status;
-
-	/* Number of entries present in the list */
-	unsigned long entries_num;
 
 	/* TOKEN to be used with this CA - if null, the default
          * one will be used */
@@ -226,10 +207,6 @@ typedef struct ocspd_config {
 	int crl_check_validity;
 	int crl_auto_reload;
 	int crl_reload_expired;
-
-	int current_crl_reload;
-	int current_crl_check;
-	int alarm_decrement;
 
 	/* DataBase Related */
 	URL *db_url;

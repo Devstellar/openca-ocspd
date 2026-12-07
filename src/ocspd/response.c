@@ -14,15 +14,13 @@ typedef enum {
 	OCSPD_INFO_UNKNOWN_STATUS     = 0,
 	OCSPD_INFO_VALID_CERT         = 1,
 	OCSPD_INFO_NON_RECOGNIZED_CA  = 2,
-	OCSPD_INFO_NON_VALID_CRL      = 3,
-	OCSPD_INFO_REVOKED            = 4
+	OCSPD_INFO_REVOKED            = 3
 } OCSPD_INFO_TYPE;
 
 static const char *statusInfo[] = {
 		"unknown certificate status",
 		"valid certificate status",
 		"request for non recognized CA",
-		"unknown status due to invalid CRL status",
 		"certificate revoked",
 		NULL
 };
@@ -232,6 +230,7 @@ PKI_X509_OCSP_RESP *make_ocsp_response(PKI_X509_OCSP_REQ *req, OCSPD_CONFIG *con
 
 	int i, id_count;
 	int signResponse;
+	int crl_locked = 0;
 
 	PKI_TIME *thisupd = NULL;
 	PKI_TIME *nextupd = NULL;
@@ -287,6 +286,10 @@ PKI_X509_OCSP_RESP *make_ocsp_response(PKI_X509_OCSP_REQ *req, OCSPD_CONFIG *con
 
 	// Gets the reference to the "now" time
 	thisupd = PKI_TIME_new(0);
+
+	/* Keep CRL entries alive until every single response has copied them. */
+	PKI_RWLOCK_read_lock(&conf->crl_lock);
+	crl_locked = 1;
 
 	/* Examine each certificate id in the request */
 	for (i = 0; i < id_count; i++) {
@@ -359,60 +362,13 @@ PKI_X509_OCSP_RESP *make_ocsp_response(PKI_X509_OCSP_REQ *req, OCSPD_CONFIG *con
 		// Response Id Type
 		resp_id_type = conf->responder_id_type;
 
-		// Here we check for the case where the CRL status is not ok, so
-		// we ask the client to try later, hopefully when we have a valid
-		// CRL to provide the response with
-		if (ca->crl_status != CRL_OK)
-		{
-			// Check the status of the CRL, if it is not valid, we return a TRY_LATER
-			// or INTERNAL_ERROR responses
-			switch(ca->crl_status)
-			{
-				case CRL_ERROR_NEXT_UPDATE:
-					// This situation does not provide any security risk, we can proceed
-					// as normal with the response building
-					break;
-
-				case CRL_ERROR_LAST_UPDATE:
-					// Here we do not have when the information was valid from, this is
-					// considered to be an internal error - let's report it to the client
-					if (resp) PKI_X509_OCSP_RESP_free(resp);
-					resp = make_error_response(PKI_X509_OCSP_RESP_STATUS_INTERNALERROR);
-					if (conf->debug)
-						PKI_log_debug("sending INTERNAL ERROR (%s)", 
-							get_crl_status_info(ca->crl_status));
-					goto end;
-					break;
-
-				case CRL_NOT_YET_VALID:
-				case CRL_EXPIRED:
-					// Since the CRL is not valid, we do not have a reliable source of
-					// information for the revocation status. The client should retry
-					// later when the information will be available
-					//
-					// NOTE: if the crlCheckValidity is set to <= 0, then we produce
-					//       the response as if the CRL was valid
-					if (conf->crl_check_validity > 0) 
-					{
-						if (resp) PKI_X509_OCSP_RESP_free(resp);
-						resp = make_error_response(PKI_X509_OCSP_RESP_STATUS_TRYLATER);
-						if (conf->debug)
-							PKI_log_debug("sending TRYLATER (%s)", 
-								get_crl_status_info(ca->crl_status));
-						goto end;
-					}
-					break;
-
-				default:
-					// In this case we have an un-identified error, let's log it and
-					// report an internal error to the client
-					PKI_X509_OCSP_RESP_add(resp, cid, PKI_OCSP_CERTSTATUS_UNKNOWN,
-						NULL, NULL, nextupd, CRL_REASON_UNSPECIFIED, NULL);
-					if (conf->debug)
-						PKI_log_debug("setting CERTSTATUS UNKNOWN for serial %s (%s)", 
-							parsedSerial, get_crl_status_info(ca->crl_status));
-					continue;
-			}
+		const char *crl_error = ocspd_crl_error(ca->crl);
+		if (crl_error) {
+			PKI_log(PKI_LOG_INFO, "Revocation status unavailable [CA: %s, Error: %s]",
+			        ca->ca_id, crl_error);
+			PKI_X509_OCSP_RESP_free(resp);
+			resp = make_error_response(PKI_X509_OCSP_RESP_STATUS_TRYLATER);
+			goto end;
 		}
 
 		// This case returns the same response for any request in case the
@@ -502,6 +458,9 @@ PKI_X509_OCSP_RESP *make_ocsp_response(PKI_X509_OCSP_REQ *req, OCSPD_CONFIG *con
 		}
 	}
 
+	PKI_RWLOCK_release_read(&conf->crl_lock);
+	crl_locked = 0;
+
 	// Let's copy the NONCE from the request
 	if (PKI_X509_OCSP_REQ_has_nonce(req))
 	{
@@ -524,6 +483,7 @@ PKI_X509_OCSP_RESP *make_ocsp_response(PKI_X509_OCSP_REQ *req, OCSPD_CONFIG *con
 	signResponse = 1;
 
 end:
+	if (crl_locked) PKI_RWLOCK_release_read(&conf->crl_lock);
 
 	// Now we need to sign the response
 	if (resp != NULL && signResponse == 1)
@@ -593,6 +553,22 @@ end:
 	return resp;
 }
 
+static PKI_MEM *ocspd_error_response_der(PKI_X509_OCSP_RESP_STATUS status)
+{
+	/* An OCSP error response consists of the status without responseBytes. */
+	OCSP_RESPONSE *response = OCSP_response_create(status, NULL);
+	unsigned char *der = NULL;
+	PKI_MEM *mem = NULL;
+	int length;
+
+	if (!response) return NULL;
+	length = i2d_OCSP_RESPONSE(response, &der);
+	if (length > 0) mem = PKI_MEM_new_data((size_t)length, der);
+	OPENSSL_free(der);
+	OCSP_RESPONSE_free(response);
+	return mem;
+}
+
 int ocspd_resp_send_socket(int connfd, PKI_X509_OCSP_RESP *r, 
 						OCSPD_CONFIG *conf) {
 
@@ -605,11 +581,9 @@ int ocspd_resp_send_socket(int connfd, PKI_X509_OCSP_RESP *r,
 	char *tmp_parsed_expire = NULL;
 
 	int buf_size = 0;
-
-	char http_resp[] =
-		"HTTP/1.0 200 OK\r\n"
-		"Content-Type: application/ocsp-response\r\n"
- 		"Content-Transfer-Encoding: Binary\r\n";
+	char http_resp[160];
+	PKI_OCSP_RESP *response = PKI_X509_get_value(r);
+	int error_status;
 
 	if ( connfd <= 0 )
 	{
@@ -617,18 +591,32 @@ int ocspd_resp_send_socket(int connfd, PKI_X509_OCSP_RESP *r,
 		return PKI_ERR;
 	}
 
-	if ((mem = PKI_X509_OCSP_RESP_put_mem(r, PKI_DATA_FORMAT_ASN1,
-					NULL, NULL, NULL )) == NULL)
+	if (!response) return PKI_ERR;
+	error_status = response->status != PKI_X509_OCSP_RESP_STATUS_SUCCESSFUL;
+	if (error_status) {
+		mem = ocspd_error_response_der(response->status);
+	} else {
+		mem = PKI_X509_OCSP_RESP_put_mem(r, PKI_DATA_FORMAT_ASN1, NULL, NULL, NULL);
+	}
+	if (!mem)
 	{
-		PKI_ERROR(PKI_ERR_MEMORY_ALLOC, NULL);
+		PKI_log_err("Cannot encode OCSP response");
 		return PKI_ERR;
 	}
 
+	snprintf(http_resp, sizeof(http_resp),
+	         "HTTP/1.0 200 OK\r\n"
+	         "Content-Type: application/ocsp-response\r\n"
+	         "Content-Transfer-Encoding: Binary\r\n%s",
+	         error_status ? "Cache-Control: no-store\r\n" : "");
+
 	// Gets the time for the expire
-	if (conf->set_nextUpdate)
-		expire = PKI_TIME_new ((conf->nmin*60) + (conf->ndays * 86400));
-	else
-		expire = PKI_TIME_new( 0 );
+	if (!error_status) {
+		if (conf->set_nextUpdate)
+			expire = PKI_TIME_new((conf->nmin * 60) + (conf->ndays * 86400));
+		else
+			expire = PKI_TIME_new(0);
+	}
 
 	if (expire)
 	{
