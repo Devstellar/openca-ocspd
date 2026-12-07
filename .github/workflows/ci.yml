@@ -1,0 +1,36 @@
+name: Build and test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev libcurl4-openssl-dev openssl python3
+      - name: Build
+        run: |
+          CONFIG_SHELL=/bin/bash ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var
+          make -j2
+      - name: Verify dependencies
+        run: |
+          ldd src/ocspd/ocspd | tee dependencies.txt
+          if grep -Eq 'libpki|libxml2|not found' dependencies.txt; then
+            exit 1
+          fi
+      - name: Run integration tests
+        run: make check
+      - name: Build release archive
+        run: make dist

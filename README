@@ -24,11 +24,11 @@ ocspd program with '--help' as an argument:
 2. INSTALL
 ==========
 
-Build requirements are a C compiler, pkg-config, OpenSSL 3.0 or newer, and
-libcurl 7.81 or newer. libcurl handles CRL downloads over HTTP and HTTPS.
+Build requirements are a C compiler, Bash, pkg-config, OpenSSL 3.0 or newer,
+and libcurl 7.81 or newer. libcurl handles CRL downloads over HTTP and HTTPS.
 Python 3 is used by the optional XML-to-TOML converter.
 
-    ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var
+    CONFIG_SHELL=/bin/bash ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var
     make
     make install
 
