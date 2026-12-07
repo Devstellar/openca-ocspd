@@ -81,7 +81,7 @@ target_triplet = @target@
 subdir = etc
 DIST_COMMON = $(srcdir)/Makefile.in $(srcdir)/Makefile.am \
 	$(top_srcdir)/build/mkinstalldirs $(srcdir)/ocspd.in \
-	$(srcdir)/ocspd.xml.in
+	$(srcdir)/ocspd.xml.in $(srcdir)/ocspd.toml.in
 ACLOCAL_M4 = $(top_srcdir)/aclocal.m4
 am__aclocal_m4_deps = $(top_srcdir)/m4/libtool.m4 \
 	$(top_srcdir)/m4/ltoptions.m4 $(top_srcdir)/m4/ltsugar.m4 \
@@ -91,7 +91,7 @@ am__configure_deps = $(am__aclocal_m4_deps) $(CONFIGURE_DEPENDENCIES) \
 	$(ACLOCAL_M4)
 mkinstalldirs = $(SHELL) $(top_srcdir)/build/mkinstalldirs
 CONFIG_HEADER = $(top_builddir)/src/ocspd/includes/config.h
-CONFIG_CLEAN_FILES = ocspd ocspd.xml
+CONFIG_CLEAN_FILES = ocspd ocspd.xml ocspd.toml
 CONFIG_CLEAN_VPATH_FILES =
 AM_V_P = $(am__v_P_@AM_V@)
 am__v_P_ = $(am__v_P_@AM_DEFAULT_V@)
@@ -273,7 +273,7 @@ etc_prefix = $(DESTDIR)$(sysconfdir)
 lib_prefix = $(DESTDIR)@libdir@
 var_prefix = $(DESTDIR)$(localstatedir)
 doc_prefix = $(DESTDIR)${datadir}/openca-prqpd
-EXTRA_DIST = ocspd.xml.in ocspd.in ca.d/*.xml
+EXTRA_DIST = ocspd.toml.in ocspd.xml.in ocspd.in ca.d/*.xml
 all: all-am
 
 .SUFFIXES:
@@ -310,6 +310,8 @@ $(am__aclocal_m4_deps):
 ocspd: $(top_builddir)/config.status $(srcdir)/ocspd.in
 	cd $(top_builddir) && $(SHELL) ./config.status $(subdir)/$@
 ocspd.xml: $(top_builddir)/config.status $(srcdir)/ocspd.xml.in
+	cd $(top_builddir) && $(SHELL) ./config.status $(subdir)/$@
+ocspd.toml: $(top_builddir)/config.status $(srcdir)/ocspd.toml.in
 	cd $(top_builddir) && $(SHELL) ./config.status $(subdir)/$@
 
 mostlyclean-libtool:
@@ -473,45 +475,24 @@ uninstall-am:
 install-data-local:
 	@$(NORMAL_INSTALL)
 	@set -e; \
-	config="$(etc_prefix)/ocspd/ocspd.xml"; \
+	config="$(etc_prefix)/ocspd/ocspd.toml"; \
+	legacy="$(etc_prefix)/ocspd/ocspd.xml"; \
 	if test -e "$$config" || test -L "$$config"; then \
-		printf '%s\n' "Keeping existing OCSPD configuration in $(etc_prefix)/ocspd"; \
+		printf '%s\n' "Keeping existing $$config. Skipping configuration installation."; \
 		exit 0; \
 	fi; \
-	$(MKDIR_P) "$(etc_prefix)/init.d" "$(etc_prefix)/ocspd/certs" \
-		"$(etc_prefix)/ocspd/crls" "$(etc_prefix)/ocspd/private" \
-		"$(etc_prefix)/ocspd/ca.d" "$(etc_prefix)/ocspd/pki/token.d" \
-		"$(etc_prefix)/ocspd/pki/hsm.d" "$(etc_prefix)/ocspd/pki/profile.d"; \
-	install_default () { \
-		if test -e "$$2" || test -L "$$2"; then return 0; fi; \
-		if test "$$3" = script; then \
-			$(INSTALL_SCRIPT) "$$1" "$$2"; \
-		else \
-			$(INSTALL_DATA) "$$1" "$$2"; \
-		fi; \
-	}; \
-	for file in *.xml; do \
-		if test -f "$$file" && test "$$file" != ocspd.xml; then \
-			install_default "$$file" "$(etc_prefix)/ocspd/$$file"; \
-		fi; \
-	done; \
-	install_default ocspd "$(etc_prefix)/init.d/ocspd" script; \
-	for file in token.d/*.xml; do \
-		if test -f "$$file"; then \
-			install_default "$$file" "$(etc_prefix)/ocspd/pki/token.d/$${file##*/}"; \
-		fi; \
-	done; \
-	for file in "$(srcdir)"/hsm.d/*.xml; do \
-		if test -f "$$file"; then \
-			install_default "$$file" "$(etc_prefix)/ocspd/pki/hsm.d/$${file##*/}"; \
-		fi; \
-	done; \
-	for file in "$(srcdir)"/ca.d/*.xml; do \
-		if test -f "$$file"; then \
-			install_default "$$file" "$(etc_prefix)/ocspd/ca.d/$${file##*/}"; \
-		fi; \
-	done; \
-	install_default ocspd.xml "$$config"
+	if test -e "$$legacy" || test -L "$$legacy"; then \
+		printf '%s\n' "Keeping existing $$legacy. Skipping configuration installation."; \
+		exit 0; \
+	fi; \
+	$(MKDIR_P) "$(etc_prefix)/ocspd/certs" "$(etc_prefix)/ocspd/crls" \
+		"$(etc_prefix)/ocspd/private"; \
+	temporary=$$(mktemp "$(etc_prefix)/ocspd/.ocspd.toml.XXXXXX"); \
+	trap 'rm -f "$$temporary"' EXIT HUP INT TERM; \
+	$(INSTALL_DATA) ocspd.toml "$$temporary"; \
+	if ! ln "$$temporary" "$$config"; then \
+		test -e "$$config" || test -L "$$config"; \
+	fi
 
 # Tell versions [3.59,3.63) of GNU make to not export all variables.
 # Otherwise a system limit (for SysV at least) may be exceeded.

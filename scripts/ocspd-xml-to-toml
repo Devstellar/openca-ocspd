@@ -252,6 +252,21 @@ def convert(source, legacy_cwd):
     ca_dir = Path(local_path(required(root, "general/caConfigDir", source), legacy_cwd, "caConfigDir"))
     pki_dir = required(root, "general/pkiConfigDir", source)
     signers = {}
+    def register_signer(directory_string, token_name):
+        directory = Path(local_path(directory_string, legacy_cwd, "pkiConfigDir"))
+        token = (directory, token_name.lower())
+        if token not in signers:
+            used_names = {name for name, _ in signers.values()}
+            signer_name = token_name
+            suffix = 2
+            while signer_name in used_names:
+                signer_name = f"{token_name}-{suffix}"
+                suffix += 1
+            signers[token] = signer_name, convert_token(directory, token_name, legacy_cwd)
+        return signers[token][0]
+
+    default_token = required(root, "general/token", source)
+    sections["server"]["default_signer"] = register_signer(pki_dir, default_token)
     issuer_ids = set()
     for path in sorted(ca_dir.iterdir()):
         if path.suffix != ".xml":
@@ -275,23 +290,11 @@ def convert(source, legacy_cwd):
             raise ConversionError(f"{path}: set an explicit crlUrl; certificate CRL distribution points require manual migration")
         issuer["crl"] = crl_source(xml["crlUrl"], legacy_cwd)
 
-        token_name = xml.get("serverToken", root.get("general/token"))
-        if token_name is None:
-            raise ConversionError(f"{path}: no software signing token configured")
+        token_name = xml.get("serverToken", default_token)
         if "serverCertUrl" in xml and "serverToken" not in xml:
             raise ConversionError(f"{path}: per-CA serverCertUrl requires manual migration")
         directory_string = xml.get("pkiConfigDir", pki_dir) if "serverToken" in xml else pki_dir
-        directory = Path(local_path(directory_string, legacy_cwd, "pkiConfigDir"))
-        token = (directory, token_name.lower())
-        if token not in signers:
-            used_names = {name for name, _ in signers.values()}
-            signer_name = token_name
-            suffix = 2
-            while signer_name in used_names:
-                signer_name = f"{token_name}-{suffix}"
-                suffix += 1
-            signers[token] = signer_name, convert_token(directory, token_name, legacy_cwd)
-        issuer["signer"] = signers[token][0]
+        issuer["signer"] = register_signer(directory_string, token_name)
         for old, new in ISSUER_FLAGS.items():
             if old in xml:
                 issuer[new] = numeric_flag(xml[old], old)

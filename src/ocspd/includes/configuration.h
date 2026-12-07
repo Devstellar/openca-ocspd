@@ -20,7 +20,11 @@
 
 #include "general.h"
 
-OCSPD_CONFIG * OCSPD_load_config( char *configfile );
+OCSPD_CONFIG * OCSPD_load_config(const char *configfile);
+OCSPD_CONFIG *ocspd_load_toml_config(const char *filename);
+OCSPD_CONFIG *ocspd_config_new(const char *filename);
+STACK_OF(OCSP_CERTID) *ca_issuer_ids_new(const PKI_X509_CERT *certificate,
+                                       const EVP_MD *configured_digest);
 
 int OCSPD_build_ca_list ( OCSPD_CONFIG *handler,
 				PKI_CONFIG_STACK *ca_conf_sk);

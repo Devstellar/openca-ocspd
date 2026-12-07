@@ -280,8 +280,8 @@ PKI_X509_OCSP_RESP *make_ocsp_response(PKI_X509_OCSP_REQ *req, OCSPD_CONFIG *con
 	tk = conf->token;
 
 	// Next update (if specified in the configuration)
-	if (conf->set_nextUpdate) {
-		nextupd = PKI_TIME_new((conf->nmin * 60 ) + (conf->ndays * 86400));
+	if (conf->response_validity_seconds) {
+		nextupd = PKI_TIME_new(conf->response_validity_seconds);
 	}
 
 	// Gets the reference to the "now" time
@@ -612,8 +612,8 @@ int ocspd_resp_send_socket(int connfd, PKI_X509_OCSP_RESP *r,
 
 	// Gets the time for the expire
 	if (!error_status) {
-		if (conf->set_nextUpdate)
-			expire = PKI_TIME_new((conf->nmin * 60) + (conf->ndays * 86400));
+		if (conf->response_validity_seconds)
+			expire = PKI_TIME_new(conf->response_validity_seconds);
 		else
 			expire = PKI_TIME_new(0);
 	}

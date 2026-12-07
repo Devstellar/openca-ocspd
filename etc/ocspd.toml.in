@@ -1,0 +1,28 @@
+# Set the signer and issuer paths before starting OCSPD.
+# Relative paths are resolved from this configuration file's directory.
+[server]
+listen = "0.0.0.0:2560"
+user = "@user@"
+group = "@group@"
+threads = 5
+timeout_seconds = 5
+default_signer = "responder"
+
+[response]
+signature_digest = "SHA256"
+include_signer_cert = true
+validity_seconds = 300
+
+[revocation]
+reload_interval_seconds = 3600
+validity_check_interval_seconds = 600
+reload_expired = true
+
+[signers.responder]
+certificate = "certs/responder.pem"
+private_key = "private/responder.key"
+
+[issuers.example]
+certificate = "certs/ca.pem"
+crl = "crls/ca.crl"
+signer = "responder"

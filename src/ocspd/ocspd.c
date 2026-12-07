@@ -7,7 +7,7 @@
  */
 
 #include "general.h"
-#include "config_check.h"
+#include "config_toml.h"
 
 static char *ocspd_warning = 
 "\n"
@@ -22,7 +22,7 @@ static char *ocspd_usage[] = {
 "\n",
 "   USAGE: ocspd args\n",
 "\n",
-" -c file         - The daemon's XML configuration file\n",
+" -c file         - The configuration file (TOML)\n",
 " --check-config file - Validate a candidate TOML configuration\n",
 " -d              - Daemon, detach from current console\n",
 " -r dir          - Directory where to jail the running process (chroot)\n",

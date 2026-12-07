@@ -16,8 +16,8 @@ ocspd_SOURCES = \
 	config.c \
 	crl.c \
 	cache.c \
-	config_check.c \
-	config_check.h \
+	config_toml.c \
+	config_toml.h \
 	tomlc17.c \
 	tomlc17.h
 

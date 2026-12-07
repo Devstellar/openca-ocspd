@@ -15,14 +15,41 @@
 
 #include "general.h"
 
+#include <limits.h>
+
 /* External imported variables */
 extern OCSPD_CONFIG * ocspd_conf;
 
-static STACK_OF(OCSP_CERTID) *ca_issuer_ids_new(const PKI_X509_CERT *cert,
-                                              const EVP_MD *configured_digest);
+OCSPD_CONFIG *ocspd_config_new(const char *filename)
+{
+	OCSPD_CONFIG *conf = calloc(1, sizeof(*conf));
+	if (!conf) return NULL;
+
+	conf->cnf_filename = strdup(filename);
+	conf->http_proto = strdup("1.0");
+	if (!conf->cnf_filename || !conf->http_proto) {
+		free(conf->cnf_filename);
+		free(conf->http_proto);
+		free(conf);
+		return NULL;
+	}
+	conf->nthreads = 5;
+	conf->max_timeout_secs = 5;
+	conf->crl_auto_reload = 3600;
+	conf->crl_reload_expired = 1;
+	conf->crl_check_validity = 600;
+	conf->responder_id_type = PKI_X509_OCSP_RESPID_TYPE_BY_KEYID;
+	for (size_t i = 0; i < sizeof(conf->mutexes) / sizeof(*conf->mutexes); i++)
+		PKI_MUTEX_init(&conf->mutexes[i]);
+	for (size_t i = 0; i < sizeof(conf->condVars) / sizeof(*conf->condVars); i++)
+		PKI_COND_init(&conf->condVars[i]);
+	PKI_RWLOCK_init(&conf->crl_lock);
+
+	return conf;
+}
 
 /* Functions */
-OCSPD_CONFIG * OCSPD_load_config(char *configfile)
+OCSPD_CONFIG * OCSPD_load_config(const char *configfile)
 {
 	OCSPD_CONFIG *h = NULL;
 	PKI_CONFIG *cnf = NULL;
@@ -31,19 +58,15 @@ OCSPD_CONFIG * OCSPD_load_config(char *configfile)
 	char *tmp_s = NULL;
 	char *tmp_s2 = NULL;
 
-	int i;
+	int days = 0;
+	int minutes = 0;
 
-	/* Check for the environment variable PRQP_CONF */
-	if (configfile == NULL) configfile = getenv("OCSPD_CONF");
+	if (!configfile) configfile = getenv("OCSPD_CONF");
+	if (!configfile) configfile = OCSPD_DEF_CONFIG_FILE;
 
-	/* If not, check for the default CONFIG_FILE */
-	if (configfile == NULL) configfile = CONFIG_FILE;
-
-	if( !configfile ) {
-		/* No config file is available */
-		PKI_log(PKI_LOG_ERR, "No config file provided!");
-		return (NULL);
-	}
+	const char *extension = strrchr(configfile, '.');
+	if (!extension || strcmp(extension, ".xml") != 0)
+		return ocspd_load_toml_config(configfile);
 
 	/* Load the config file */
 	if(( cnf = PKI_CONFIG_load ( configfile )) == NULL ) {
@@ -51,41 +74,8 @@ OCSPD_CONFIG * OCSPD_load_config(char *configfile)
 			configfile );
 		return (NULL);
 	}
-	if(( h = (OCSPD_CONFIG *)PKI_Malloc(sizeof(OCSPD_CONFIG))) == NULL) {
-		PKI_ERROR(PKI_ERR_MEMORY_ALLOC, NULL);
-		goto err;
-	}
-
-	/* Set the group and user string to NULL */
-	h->user = NULL;
-	h->group = NULL;
-
-	/* Set the PRQPD verbose status */
-	h->verbose   = 0;
-	h->debug     = 0;
-	h->nthreads  = 5;
-	h->http_proto = "1.0";
-	h->max_timeout_secs = 5;
-
-	h->crl_auto_reload = 3600;
-	h->crl_reload_expired = 1;
-	h->crl_check_validity = 600;
-
-	/* Keep the configuration filename for diagnostics. */
-	h->cnf_filename = strdup( configfile );
-
-	/* Initialize the COND variables and MUTEXES */
-	for( i = 0; i < sizeof ( h->mutexes ) / sizeof( PKI_MUTEX ); i++ )
-	{
-		PKI_MUTEX_init ( &h->mutexes[i] );
-	}
-
-	for( i = 0; i < sizeof ( h->condVars ) / sizeof( PKI_COND ); i++)
-	{
-		PKI_COND_init ( &h->condVars[i] );
-	}
-
-	PKI_RWLOCK_init ( &h->crl_lock );
+	h = ocspd_config_new(configfile);
+	if (!h) goto err;
 
 	/* Token Initialization */
 	if (( tmp_s = PKI_CONFIG_get_value( cnf, "/serverConfig/general/pkiConfigDir")) == NULL)
@@ -239,6 +229,7 @@ OCSPD_CONFIG * OCSPD_load_config(char *configfile)
 	/* HTTP Version */
 	if((tmp_s = PKI_CONFIG_get_value( cnf, "/serverConfig/network/httpProtocol")) != NULL)
 	{
+		free(h->http_proto);
 		h->http_proto = strdup(tmp_s);
 		PKI_Free(tmp_s);
 	}
@@ -347,17 +338,22 @@ OCSPD_CONFIG * OCSPD_load_config(char *configfile)
 	/* Now Parse the PRQP Response Section */
 	if ((tmp_s = PKI_CONFIG_get_value( cnf, "/serverConfig/response/validity/days" )) != NULL)
 	{
-		h->ndays = atoi(tmp_s);
+		days = atoi(tmp_s);
 		PKI_Free(tmp_s);
 	}
 
 	if ((tmp_s = PKI_CONFIG_get_value( cnf, "/serverConfig/response/validity/mins" )) != NULL)
 	{
-		h->nmin = atoi(tmp_s);
+		minutes = atoi(tmp_s);
 		PKI_Free(tmp_s);
 	}
 
-	h->set_nextUpdate = h->ndays * 3600 + h->nmin * 60;
+	int64_t validity = (int64_t)days * 86400 + (int64_t)minutes * 60;
+	if (validity < 0 || validity > INT_MAX) {
+		PKI_log_err("Response validity outside the supported range");
+		goto err;
+	}
+	h->response_validity_seconds = (int)validity;
 
 	/* Database Options */
 	if ((tmp_s = PKI_CONFIG_get_value( cnf, "/serverConfig/general/dbUrl")) != NULL)
@@ -867,7 +863,7 @@ void CA_LIST_ENTRY_free ( CA_LIST_ENTRY *ca ) {
 	if (ca->creds) PKI_CRED_free(ca->creds);
 
 	// Free Server's Token
-	if (ca->token) PKI_TOKEN_free(ca->token);
+	if (ca->token && !ca->token_borrowed) PKI_TOKEN_free(ca->token);
 	if (ca->token_name) PKI_Free(ca->token_name);
 	if (ca->server_cert) PKI_X509_CERT_free(ca->server_cert);
 
@@ -904,7 +900,7 @@ CA_LIST_ENTRY * OCSPD_ca_entry_new ( OCSPD_CONFIG *handler,
 
 }
 
-static STACK_OF(OCSP_CERTID) *ca_issuer_ids_new(const PKI_X509_CERT *cert,
+STACK_OF(OCSP_CERTID) *ca_issuer_ids_new(const PKI_X509_CERT *cert,
                                               const EVP_MD *configured_digest)
 {
 	const EVP_MD *digests[] = {
