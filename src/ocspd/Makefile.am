@@ -15,10 +15,15 @@ ocspd_SOURCES = \
 	response.c \
 	config.c \
 	crl.c \
-	cache.c
+	cache.c \
+	config_toml.c \
+	config_toml.h \
+	tomlc17.c \
+	tomlc17.h
 
 EXTRA_DIST = \
-	includes/*.h
+	includes/*.h \
+	tomlc17.LICENSE
 
 ocspd_CPPFLAGS = -I. $(LIBPKI_CFLAGS)
 ocspd_LDADD = $(LIBPKI_LDLIBS)

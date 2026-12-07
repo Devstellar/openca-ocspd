@@ -40,7 +40,6 @@
 #define OCSP_RESP_TYPE		"application/ocsp-response"
 
 #define BASE_SECTION    	"ocspd"
-#define CONFIG_FILE 		"ocspd.xml"
 
 #define ENV_OCSPD_USER		"user"
 #define ENV_OCSPD_GROUP		"group"
@@ -125,6 +124,7 @@ typedef struct ca_list_st {
 	char *token_name;
 	char *token_config_dir;
 	PKI_TOKEN *token;
+	int token_borrowed;
 	
 	/* CREDS for TLS connections */
 	PKI_CRED * creds;
@@ -175,9 +175,7 @@ typedef struct ocspd_config {
 	int testmode;
 
 	/* Default Response's validity time */
-	int nmin;
-	int ndays;
-	int set_nextUpdate;
+	int response_validity_seconds;
 
 	int flags;
 
@@ -199,6 +197,7 @@ typedef struct ocspd_config {
 	char *token_name;
 	char *token_config_dir;
 	PKI_TOKEN *token;
+	PKI_TOKEN_STACK *loaded_signers;
 
 	/* CAs entry list */
 	PKI_STACK *ca_list;

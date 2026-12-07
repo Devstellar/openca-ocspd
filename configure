@@ -13337,7 +13337,7 @@ ocspd_sysconfdir=$(ocspd_expand_directory "$sysconfdir")
 ocspd_localstatedir=$(ocspd_expand_directory "$localstatedir")
 ocspd_sbindir=$(ocspd_expand_directory "$sbindir")
 
-ac_config_files="$ac_config_files Makefile src/Makefile src/global-vars src/ocspd/Makefile src/ocspd/includes/ocspdv.h docs/Makefile etc/Makefile etc/ocspd etc/ocspd.xml etc/token.d/software.xml etc/token.d/etoken.xml etc/token.d/eracom.xml contrib/openca-ocspd.pc contrib/openca-ocspd.xml contrib/openca-ocspd-common.xml scripts/ocspd-genreq.sh"
+ac_config_files="$ac_config_files Makefile src/Makefile src/global-vars src/ocspd/Makefile src/ocspd/includes/ocspdv.h docs/Makefile etc/Makefile etc/ocspd etc/ocspd.xml etc/ocspd.toml etc/token.d/software.xml etc/token.d/etoken.xml etc/token.d/eracom.xml contrib/openca-ocspd.pc contrib/openca-ocspd.xml contrib/openca-ocspd-common.xml scripts/ocspd-genreq.sh"
 
 cat >confcache <<\_ACEOF
 # This file is a shell script that caches the results of configure
@@ -14385,6 +14385,7 @@ do
     "etc/Makefile") CONFIG_FILES="$CONFIG_FILES etc/Makefile" ;;
     "etc/ocspd") CONFIG_FILES="$CONFIG_FILES etc/ocspd" ;;
     "etc/ocspd.xml") CONFIG_FILES="$CONFIG_FILES etc/ocspd.xml" ;;
+    "etc/ocspd.toml") CONFIG_FILES="$CONFIG_FILES etc/ocspd.toml" ;;
     "etc/token.d/software.xml") CONFIG_FILES="$CONFIG_FILES etc/token.d/software.xml" ;;
     "etc/token.d/etoken.xml") CONFIG_FILES="$CONFIG_FILES etc/token.d/etoken.xml" ;;
     "etc/token.d/eracom.xml") CONFIG_FILES="$CONFIG_FILES etc/token.d/eracom.xml" ;;

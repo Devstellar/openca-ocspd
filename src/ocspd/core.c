@@ -33,7 +33,7 @@ int start_threaded_server ( OCSPD_CONFIG * ocspd_conf )
 	// Just print a nice log message when exits
 	atexit(close_server);
 
-	if( ocspd_conf->token ) {
+	if (ocspd_conf->token && !ocspd_conf->loaded_signers) {
 
 		if( PKI_TOKEN_init(ocspd_conf->token, 
 				ocspd_conf->token_config_dir, ocspd_conf->token_name)
@@ -82,7 +82,7 @@ int start_threaded_server ( OCSPD_CONFIG * ocspd_conf )
 		if ((ca = PKI_STACK_get_num( ocspd_conf->ca_list, i )) == NULL)
 			continue;
 
-		if (ca->token_name == NULL)
+		if (ca->token_name == NULL || ca->token_borrowed)
 			continue;
 
 		if ((ca->token = PKI_TOKEN_new_null()) == NULL)

@@ -445,6 +445,7 @@ AC_OUTPUT(
 	etc/Makefile
 	etc/ocspd
 	etc/ocspd.xml
+	etc/ocspd.toml
 	etc/token.d/software.xml
 	etc/token.d/etoken.xml
 	etc/token.d/eracom.xml

@@ -7,6 +7,7 @@
  */
 
 #include "general.h"
+#include "config_toml.h"
 
 static char *ocspd_warning = 
 "\n"
@@ -21,7 +22,8 @@ static char *ocspd_usage[] = {
 "\n",
 "   USAGE: ocspd args\n",
 "\n",
-" -c file         - The configuration file\n",
+" -c file         - The configuration file (TOML)\n",
+" --check-config file - Validate a candidate TOML configuration\n",
 " -d              - Daemon, detach from current console\n",
 " -r dir          - Directory where to jail the running process (chroot)\n",
 " -k pwd          - Password protecting the private key (if any)\n",
@@ -63,6 +65,13 @@ int main ( int argc, char *argv[] ) {
 	int i = 0;
 	pid_t pid = 0;
 	pid_t ppid = 0;
+
+	if (argc > 1 && strcmp(argv[1], "--check-config") == 0) {
+		if (argc == 3 && argv[2][0] != '-')
+			return ocspd_check_config(argv[2]);
+		fprintf(stderr, "Usage: ocspd --check-config FILE\n");
+		return 2;
+	}
 
 	/* Let's init LibPKI */
 	PKI_init_all();
