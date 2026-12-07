@@ -100,34 +100,6 @@ typedef struct x509_crl_entry
 
 	} X509_CRL_ENTRY;
 
-typedef struct ca_entry_certid
-	{
-
-		/* This is just the structure which we want to
-		   memcmp - the len is needed as we don't know the
-		   exact length of the passed hash (it is the upper
-		   limit for the memcmp() */
-
-		// The Hash Algorithm that was used
-		X509_ALGOR *hashAlgorithm;
-
-		// Identifier for the CA
-		ASN1_OCTET_STRING *keyHash;
-		ASN1_OCTET_STRING *nameHash;
-
-		// Holds the indication for the current status of the CRL
-		int crl_status;
-
-	} CA_ENTRY_CERTID;
-
-#define sk_CA_ENTRY_CERTID_new_null() SKM_sk_new_null(CA_ENTRY_CERTID)
-#define sk_CA_ENTRY_CERTID_push(st, val) SKM_sk_push(CA_ENTRY_CERTID, (st), (val))
-#define sk_CA_ENTRY_CERTID_pop(st) SKM_sk_pop(CA_ENTRY_CERTID, (st))
-#define sk_CA_ENTRY_CERTID_value(st, i) SKM_sk_value(CA_ENTRY_CERTID, (st), (i))
-#define sk_CA_ENTRY_CERTID_num(st) SKM_sk_num(CA_ENTRY_CERTID, (st))
-#define sk_CA_ENTRY_CERTID_sort(st) SKM_sk_sort(CA_ENTRY_CERTID, (st))
-#define sk_CA_ENTRY_CERTID_find(st) SKM_sk_find(CA_ENTRY_CERTID, (st))
-
 /* List of available CAs */
 typedef struct ca_list_st {
 
@@ -140,8 +112,8 @@ typedef struct ca_list_st {
 	/* CA certificate */
 	PKI_X509_CERT *ca_cert;
 
-	/* Cert Identifier */
-	CA_ENTRY_CERTID *cid;
+	/* Issuer identifiers for supported CertID digests */
+	STACK_OF(OCSP_CERTID) *issuer_ids;
 
 	/* CA certificate URL */
 	URL *ca_url;

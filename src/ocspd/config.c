@@ -18,6 +18,9 @@
 /* External imported variables */
 extern OCSPD_CONFIG * ocspd_conf;
 
+static STACK_OF(OCSP_CERTID) *ca_issuer_ids_new(const PKI_X509_CERT *cert,
+                                              const EVP_MD *configured_digest);
+
 /* Functions */
 OCSPD_CONFIG * OCSPD_load_config(char *configfile)
 {
@@ -261,20 +264,18 @@ OCSPD_CONFIG * OCSPD_load_config(char *configfile)
 	}
 
 
-	// Default
-	h->digest = PKI_DIGEST_ALG_SHA1;
-
-	/* Digest Algorithm to be used */
+	/* Additional CertID digest configured for compatibility. */
+	h->digest = NULL;
 	if ((tmp_s = PKI_CONFIG_get_value(cnf, "/serverConfig/response/digestAlgorithm" )) != NULL)
 	{
 		h->digest = (PKI_DIGEST_ALG *)PKI_DIGEST_ALG_get_by_name( tmp_s );
 
 		if (!h->digest) 
 		{
-			PKI_log_err("Can not parse response digest algorithm: %s", tmp_s);
+			PKI_log_err("Can not parse CertID digest algorithm: %s", tmp_s);
 			exit(1);
 		}
-		else PKI_log_debug("Selected response digest algorithm: %s", tmp_s);
+		else PKI_log_debug("Configured CertID digest algorithm: %s", tmp_s);
 
 		PKI_Free(tmp_s);
 	}
@@ -585,8 +586,12 @@ int OCSPD_build_ca_list ( OCSPD_CONFIG *handler,
 		// Copies the CA Identifier to the CA Entry
 		ca->ca_id = tmp_id;
 
-		// Generates a new CERTID entry
-		ca->cid = CA_ENTRY_CERTID_new(ca->ca_cert, handler->digest);
+		ca->issuer_ids = ca_issuer_ids_new(ca->ca_cert, handler->digest);
+		if (ca->issuer_ids == NULL) {
+			PKI_log_err("Cannot build OCSP issuer identifiers [CA: %s]", ca->ca_id);
+			CA_LIST_ENTRY_free(ca);
+			continue;
+		}
 
 		/* Get the CRL URL and the CRL itself */
 		if ((tmp_s = PKI_CONFIG_get_value(cnf, "/caConfig/crlUrl")) == NULL)
@@ -934,54 +939,39 @@ int ocspd_reload_all_ca ( OCSPD_CONFIG *conf ) {
 
 	// Goes through all the configured CA Entries
 	for( i = 0; i < PKI_STACK_elements(conf->ca_list); i++) {
+		PKI_X509_CERT *new_cert;
+		STACK_OF(OCSP_CERTID) *new_issuer_ids;
 
 		// Gets the Entry in the CA list
 		ca = PKI_STACK_get_num(conf->ca_list, i);
 
-		// If this CA cert was from a URL, let's reload it
-		if (ca->ca_url) {
-
-			// Free the old CA Certificate
-			if (ca->ca_cert) PKI_X509_CERT_free(ca->ca_cert);
-
-			// Get the CA certificate
-			if ((ca->ca_cert = PKI_X509_CERT_get_url(ca->ca_url,
-							         PKI_DATA_FORMAT_UNKNOWN, NULL, NULL )) == NULL) {
-
-				// Can not get the CA Cert from the URL
-				PKI_log_err("Can not load CA cert [CA: %s, URL: %s]",
-						ca->ca_id, ca->ca_url->url_s);
-
-				// Next Entry
-				continue;
-			}
-
-		} else {
-
-			// Missing the CA certificate's URL
+		if (!ca->ca_url) {
 			PKI_log_err("Can not load CA cert [CA: %s]",
 					ca->ca_id);
-
-			// Next Entry
 			continue;
 		}
 
-		// Some Logging Info
+		new_cert = PKI_X509_CERT_get_url(ca->ca_url, PKI_DATA_FORMAT_UNKNOWN,
+					       NULL, NULL);
+		if (new_cert == NULL) {
+			PKI_log_err("Can not load CA cert [CA: %s, URL: %s]",
+				    ca->ca_id, ca->ca_url->url_s);
+			continue;
+		}
+
+		new_issuer_ids = ca_issuer_ids_new(new_cert, conf->digest);
+		if (new_issuer_ids == NULL) {
+			PKI_log_err("Cannot build OCSP issuer identifiers [CA: %s]", ca->ca_id);
+			PKI_X509_CERT_free(new_cert);
+			continue;
+		}
+
+		if (ca->ca_cert) PKI_X509_CERT_free(ca->ca_cert);
+		sk_OCSP_CERTID_pop_free(ca->issuer_ids, OCSP_CERTID_free);
+		ca->ca_cert = new_cert;
+		ca->issuer_ids = new_issuer_ids;
 		PKI_log(PKI_LOG_INFO, "CA Certificate loaded successfully [CA: %s]",
-					ca->ca_id );
-
-		// Free existing memory
-		if (ca->cid) CA_ENTRY_CERTID_free(ca->cid);
-		ca->cid = NULL;
-
-		// Generates anew CA Entry
-		if ((ca->cid = CA_ENTRY_CERTID_new(ca->ca_cert,
-						conf->digest)) == NULL ) {
-			PKI_log_err( "CA List structure init error (Can not create a new CERTID) [CA: %s]",
-				ca->ca_id);
-			continue;
-		}
-
+			ca->ca_id);
 	}
 
 	// Success
@@ -1054,7 +1044,7 @@ CA_LIST_ENTRY * CA_LIST_ENTRY_new ( void ) {
 	}
 
 	// Data Structure Initialization
-	ca->cid        = NULL;
+	ca->issuer_ids = NULL;
 	ca->ca_url     = NULL;
 	ca->ca_cert    = NULL;
 	ca->crl_url    = NULL;
@@ -1079,7 +1069,7 @@ void CA_LIST_ENTRY_free ( CA_LIST_ENTRY *ca ) {
 	// Free CA related memory
 	if (ca->ca_id) PKI_Free (ca->ca_id);
 	if (ca->ca_cert) PKI_X509_CERT_free(ca->ca_cert);
-	if (ca->cid) CA_ENTRY_CERTID_free(ca->cid);
+	sk_OCSP_CERTID_pop_free(ca->issuer_ids, OCSP_CERTID_free);
 	if (ca->creds) PKI_CRED_free(ca->creds);
 
 	// Free Server's Token
@@ -1112,8 +1102,7 @@ CA_LIST_ENTRY * OCSPD_ca_entry_new ( OCSPD_CONFIG *handler,
 
 	if (( ret = PKI_Malloc ( sizeof( CA_LIST_ENTRY ) )) == NULL ) return NULL;
 
-	/* Let's get the CA_ENTRY_CERTID */
-	if ((ret->cid = CA_ENTRY_CERTID_new ( x, handler->digest )) == NULL)
+	if ((ret->issuer_ids = ca_issuer_ids_new(x, handler->digest)) == NULL)
 	{
 		CA_LIST_ENTRY_free ( ret );
 		return NULL;
@@ -1123,133 +1112,39 @@ CA_LIST_ENTRY * OCSPD_ca_entry_new ( OCSPD_CONFIG *handler,
 
 }
 
-/* ---------------------------- CA_ENTRY_CERTID ------------------------- */
+static STACK_OF(OCSP_CERTID) *ca_issuer_ids_new(const PKI_X509_CERT *cert,
+                                              const EVP_MD *configured_digest)
+{
+	const EVP_MD *digests[] = {
+		EVP_sha1(), EVP_sha256(), EVP_sha384(), EVP_sha512(), NULL
+	};
+	size_t digest_count = sizeof(digests) / sizeof(digests[0]) - 1;
+	STACK_OF(OCSP_CERTID) *issuer_ids;
 
-CA_ENTRY_CERTID * CA_ENTRY_CERTID_new ( PKI_X509_CERT *cert, 
-					PKI_DIGEST_ALG * digestAlg ) {
-
-	CA_ENTRY_CERTID *ret = NULL;
-
-	const PKI_STRING *keyString = NULL;
-	PKI_DIGEST *keyDigest = NULL;
-
-	const PKI_X509_NAME *iName = NULL;
-	PKI_DIGEST *nameDigest = NULL;
-
-	// Check for needed info
 	if (!cert || !cert->value) return NULL;
 
-	// Use SHA1 as default digest algorithm
-	if (!digestAlg) digestAlg = PKI_DIGEST_ALG_SHA1;
+	if (configured_digest) {
+		int configured_nid = EVP_MD_type(configured_digest);
+		size_t i;
 
-	// Allocate Memory for the CA_ENTRY_CERTID
-	if((ret = PKI_Malloc(sizeof(CA_ENTRY_CERTID))) == NULL) {
-
-		// Error, can not allocate memory
-		PKI_ERROR(PKI_ERR_MEMORY_ALLOC, NULL);
-		goto err;
+		for (i = 0; i < digest_count; i++) {
+			if (EVP_MD_type(digests[i]) == configured_nid) break;
+		}
+		if (i == digest_count) digests[digest_count++] = configured_digest;
 	}
 
-	// Retrieves the subject name from the certificate
-	if ((iName = PKI_X509_CERT_get_data(cert, PKI_X509_DATA_SUBJECT)) == NULL)
-	{
-		// Error, can not parse the certificate
-		PKI_log_err("Can not get certificate's subject");
-		goto err;
-	}
+	issuer_ids = sk_OCSP_CERTID_new_null();
+	if (issuer_ids == NULL) return NULL;
 
-	// Let's build the HASH of the Name
-	if((nameDigest = PKI_X509_NAME_get_digest((PKI_X509_NAME *)iName, digestAlg)) == NULL) {
-
-		// Error, Can not get the digest of the name
-		PKI_log_err("Can not get digest string from certificate's subject");
-		goto err;
-	}
-
-	// Assign the new OCTET string tothe nameHash field
-	if ((ret->nameHash = PKI_STRING_new(PKI_STRING_OCTET,
-			(char *) nameDigest->digest, (ssize_t) nameDigest->size)) == NULL) {
-
-		// Error, can not transfer ownership of the nameHash
-		PKI_log_err("Can not assign nameHash to CERTID");
-		goto err;
-	}
-	
-	// Let's get the key bitstring from the certificate
-	if ((keyString = PKI_X509_CERT_get_data(cert, 
-				PKI_X509_DATA_PUBKEY_BITSTRING)) == NULL) {
-
-		// Error, can not parse the certificate
-		PKI_log_err("Can not get certificate's pubkey bitstring");
-		goto err;
-
-	} else {
-
-		// We build the keyDigest from the keyString
-		if ((keyDigest = PKI_STRING_get_digest((PKI_STRING *)keyString, digestAlg)) == NULL) {
-
-			// Error, can not get digest for the key
-			PKI_log_err("Can not create new keyDigest from keyString");
-			goto err;
+	for (size_t i = 0; i < digest_count; i++) {
+		/* A NULL subject builds an issuer identifier without a serial. */
+		OCSP_CERTID *issuer_id = OCSP_cert_to_id(digests[i], NULL, cert->value);
+		if (!issuer_id || !sk_OCSP_CERTID_push(issuer_ids, issuer_id)) {
+			OCSP_CERTID_free(issuer_id);
+			sk_OCSP_CERTID_pop_free(issuer_ids, OCSP_CERTID_free);
+			return NULL;
 		}
 	}
 
-	// Assign the keyHash to the returned structure
-	if((ret->keyHash = PKI_STRING_new(PKI_STRING_OCTET,
-				(char *) keyDigest->digest, (ssize_t) keyDigest->size)) == NULL) {
-
-		// Error, can not transfer ownership of the keyHash
-		PKI_log_err("Can not assign keyHash to CERTID");
-
-		// Failure
-		goto err;
-	}
-
-	// Set the Digest Algorithm used
-	if ((ret->hashAlgorithm = PKI_X509_ALGOR_VALUE_new_digest(digestAlg)) == NULL) {
-
-		// Can not retrieve a new digest algorithm reference
-		PKI_log_err("Can not create a new hashAlgorithm for the CA CERTID");
-
-		// Free memory
-		if( ret ) CA_ENTRY_CERTID_free ( ret );
-		
-		// Failure
-		goto err;
-	}
-
-	// Free the allocated Memory
-	if (nameDigest) PKI_DIGEST_free(nameDigest);
-	if (keyDigest) PKI_DIGEST_free(keyDigest);
-
-	// All Done
-	return ret;
-
-err:
-
-	// Free the allocated Memory
-	if (nameDigest) PKI_DIGEST_free(nameDigest);
-	if (keyDigest) PKI_DIGEST_free(keyDigest);
-	if (ret) CA_ENTRY_CERTID_free (ret);
-
-	// Failed
-	return NULL;
+	return issuer_ids;
 }
-
-
-void CA_ENTRY_CERTID_free(CA_ENTRY_CERTID *cid) {
-
-	// Input Checks
-	if ( !cid ) return;
-
-	// Free Internal Memory
-	if (cid->keyHash) PKI_STRING_free(cid->keyHash);
-	if (cid->nameHash) PKI_STRING_free(cid->nameHash);
-
-	// Free the memory for the data structure
-	PKI_Free(cid);
-
-	// Done
-	return;
-}
-

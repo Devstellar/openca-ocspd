@@ -723,64 +723,22 @@ int ocspd_resp_send_socket(int connfd, PKI_X509_OCSP_RESP *r,
 
 CA_LIST_ENTRY *OCSPD_CA_ENTRY_find(OCSPD_CONFIG *conf, OCSP_CERTID *cid)
 {
-	// STACK_OF(CA_ENTRY_CERTID) *a = NULL;
-
-	int i = 0, ret = PKI_OK;
-
-	OCSP_CERTID *b = NULL;
-	CA_LIST_ENTRY *ca = NULL;
-	CA_ENTRY_CERTID *tmp = NULL;
-
-	b = cid;
-
-	if (conf == NULL || conf->ca_list == NULL ) 
-	{
-		PKI_log_err("ERROR: missing conf and/or ca_list");
-		return NULL;
-	}
+	if (!conf || !conf->ca_list || !cid) return NULL;
 
 	int elements = PKI_STACK_elements(conf->ca_list);
-	for ( i = 0; i < elements; i++ )
-	{
-		ca = (CA_LIST_ENTRY *) PKI_STACK_get_num(conf->ca_list, i);
+	for (int i = 0; i < elements; i++) {
+		CA_LIST_ENTRY *ca = PKI_STACK_get_num(conf->ca_list, i);
+		if (!ca || !ca->issuer_ids) continue;
 
-		tmp = ca->cid;
+		for (int j = 0; j < sk_OCSP_CERTID_num(ca->issuer_ids); j++) {
+			OCSP_CERTID *issuer_id = sk_OCSP_CERTID_value(ca->issuer_ids, j);
 
-		/* Check for hashes */
-		if((ret = ASN1_OCTET_STRING_cmp(tmp->nameHash,
-			PKI_OCSP_CERTID_get_issuerNameHash(b))) != 0 ) {
-			if (conf->debug) {
-				PKI_log_debug("CRL::CA [%s] nameHash mismatch (%d)", 
-					ca->ca_id, ret);
-			}
-			continue;
+			/* Match the digest OID and both issuer hashes. */
+			if (OCSP_id_issuer_cmp(issuer_id, cid) == 0) return ca;
 		}
-		else if( conf->debug ) {
-			PKI_log_debug("CRL::CA [%s] nameHash OK", ca->ca_id);
-		}
-
-		if ((ret = ASN1_OCTET_STRING_cmp(tmp->keyHash, 
-						 PKI_OCSP_CERTID_get_issuerKeyHash(b))) != 0)
-		{
-			if (conf->debug)
-			{
-				PKI_log_debug("CRL::CA [%s] issuerKeyHash mismatch (%d)",
-				 	ca->ca_id, ret);
-			}
-			continue;
-
-		}
-		else if (conf->debug) 
-		{
-			PKI_log_debug("CRL::CA [%s] issuerKeyHash OK", ca->ca_id);
-		}
-
-		/* If here we have found it! */
-		if (!ret) return ( ca );
 	}
 
-	/* Here we have not found any suitable CA */
-	return(NULL);
+	return NULL;
 }
 
 X509_REVOKED *OCSPD_REVOKED_find (CA_LIST_ENTRY *ca, ASN1_INTEGER *serial) {

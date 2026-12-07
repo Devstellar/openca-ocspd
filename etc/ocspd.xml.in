@@ -53,9 +53,8 @@
    <pki:response>
       <!-- Max size of incoming requests -->
       <pki:maxReqSize>8192</pki:maxReqSize>
-      <!-- Digest Algorithm to be used when building responses, currently
-           the standard specifies SHA1 as the only supported algorithm -->
-      <pki:digestAlgorithm>SHA1</pki:digestAlgorithm>
+      <!-- SHA1, SHA256, SHA384, and SHA512 are accepted for request CertIDs.
+           To also accept SHA224, set <pki:digestAlgorithm>SHA224</pki:digestAlgorithm>. -->
       <!-- Digest Algorithm to be used when signing responses, currently
            for some CISCO devices SHA1 is the only supported algorithm -->
       <pki:signatureDigestAlgorithm>SHA256</pki:signatureDigestAlgorithm>
