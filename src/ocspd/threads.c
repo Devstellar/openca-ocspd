@@ -111,7 +111,12 @@ void * thread_main ( void *arg )
 		PKI_MUTEX_release ( &ocspd_conf->mutexes[SRVFD_MUTEX] );
 
 		// Retrieves the request from the socket
-		req = ocspd_req_get_socket(connfd, ocspd_conf);
+		if ((req = ocspd_req_get_socket(connfd, ocspd_conf)) == NULL)
+		{
+			PKI_log_err("Incoming Request Error");
+			PKI_NET_close(connfd);
+			continue;
+		}
 
 		// Debugging Info
 		PKI_log_debug("Received Request [PTR: %p]", req);
