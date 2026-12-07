@@ -101,3 +101,26 @@ certificate for compatibility with existing clients and uses
 The TOML parser is [tomlc17](https://github.com/cktan/tomlc17), release
 `R261116`, commit `bfc5b9cd953daa07d095dc7e893954b2115ee8e0`. The source files
 and [MIT license](../src/ocspd/tomlc17.LICENSE) are included for offline builds.
+
+## RFC 9919 response profile
+
+To select the lightweight response profile, add these settings to the
+existing `[response]` table:
+
+```toml
+[response]
+profile = "rfc9919"
+validity_seconds = 300
+```
+
+The profile requires a positive response validity (300 seconds when
+omitted) and responder IDs by key (`responder_id = "keyid"`). Normal
+responses include the signer's certificate. The daemon can still answer
+requests that use SHA-1 or SHA-512 CertIDs and echo a requested nonce.
+
+If the issuer is unknown or its usable revocation data is unavailable, the
+profile returns an unsigned `unauthorized` response with `Cache-Control:
+no-store`. Successful responses include `Last-Modified` from the signed
+`producedAt`, `Expires` from the signed `nextUpdate`, a strong SHA-256
+`ETag` of the DER response, and a cache lifetime shorter than the signed
+validity. See [RFC 9919](https://www.rfc-editor.org/rfc/rfc9919.html).

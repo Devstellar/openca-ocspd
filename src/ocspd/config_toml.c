@@ -43,6 +43,7 @@ static const struct setting server_settings[] = {
 };
 
 static const struct setting response_settings[] = {
+	{"profile", TOML_STRING, 0, 0},
 	{"max_request_bytes", TOML_INT64, 0, 1},
 	{"additional_certid_digest", TOML_STRING, 0, 0},
 	{"signature_digest", TOML_STRING, 0, 0},
@@ -409,6 +410,10 @@ static int validate_settings(toml_datum_t root)
 	value = toml_get(server, "http_version");
 	if (value.type == TOML_STRING && strcmp(value.u.s, "1.0") && strcmp(value.u.s, "1.1"))
 		return diagnostic("server", "http_version", "expected 1.0 or 1.1");
+	value = toml_get(response, "profile");
+	if (value.type == TOML_STRING && strcmp(value.u.s, "rfc9919") != 0)
+		return diagnostic("response", "profile", "expected rfc9919");
+
 	value = toml_get(response, "responder_id");
 	if (value.type == TOML_STRING && strcmp(value.u.s, "name") && strcmp(value.u.s, "keyid"))
 		return diagnostic("response", "responder_id", "expected name or keyid");
@@ -483,11 +488,17 @@ static int apply_settings(OCSPD_CONFIG *conf, toml_datum_t root)
 	if (!conf->listen_host || !conf->listen_port) return 0;
 
 	conf->max_req_size = (size_t)integer_setting(response, "max_request_bytes", OCSPD_DEFAULT_MAX_REQUEST);
-	conf->response_validity_seconds = integer_setting(response, "validity_seconds", 0);
+	conf->rfc9919 = toml_get(response, "profile").type == TOML_STRING;
+	conf->response_validity_seconds = integer_setting(response, "validity_seconds",
+							  conf->rfc9919 ? 300 : 0);
 	conf->add_issuer_cert = boolean_setting(response, "include_issuer_cert", 0);
 	value = toml_get(response, "responder_id");
 	if (value.type == TOML_STRING && strcmp(value.u.s, "name") == 0)
 		conf->responder_id_by_key = 0;
+	if (conf->rfc9919 && !conf->responder_id_by_key)
+		return diagnostic("response", "responder_id", "rfc9919 requires keyid");
+	if (conf->rfc9919 && !conf->response_validity_seconds)
+		return diagnostic("response", "validity_seconds", "rfc9919 requires a positive validity");
 
 	value = toml_get(response, "additional_certid_digest");
 	if (value.type == TOML_STRING)
