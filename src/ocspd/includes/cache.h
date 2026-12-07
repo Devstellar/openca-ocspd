@@ -23,7 +23,7 @@ typedef struct ocspd_cache_entry_st {
 	ASN1_INTEGER		* serialNumber;
 
 	// Cached Response
-	PKI_OCSP_RESP		* response;
+	OCSP_RESPONSE		* response;
 
 	// Time until the response is valid
 	time_t			   expires;

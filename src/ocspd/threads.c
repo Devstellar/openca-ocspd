@@ -50,8 +50,8 @@ void * thread_main ( void *arg )
 	int thread_nr = -1;
 	int *arg_int  = NULL;
 
-	PKI_X509_OCSP_REQ  *req = NULL;
-	PKI_X509_OCSP_RESP *resp = NULL;
+	OCSP_REQUEST *req = NULL;
+	OCSP_RESPONSE *resp = NULL;
 
 	if (arg)
 	{
@@ -132,12 +132,7 @@ void * thread_main ( void *arg )
 			PKI_log_err("Can not generate the OCSP response (internal error)");
 
 			// Generate the error response
-			resp = PKI_X509_OCSP_RESP_new();
-			if (resp != NULL)
-			{
-				PKI_X509_OCSP_RESP_set_status(resp,
-					PKI_X509_OCSP_RESP_STATUS_MALFORMEDREQUEST );
-			}
+			resp = OCSP_response_create(OCSP_RESPONSE_STATUS_INTERNALERROR, NULL);
 		}
 
 		// If we have a response, let's send it over the wire and free
@@ -148,11 +143,11 @@ void * thread_main ( void *arg )
 			ocspd_resp_send_socket( connfd, resp, ocspd_conf );
 
 			// Frees the response memory
-			PKI_X509_OCSP_RESP_free (resp);
+			OCSP_RESPONSE_free(resp);
 		}
 
 		// Free the memory associated with the request
-		if (req != NULL) PKI_X509_OCSP_REQ_free (req);
+		OCSP_REQUEST_free(req);
 
 		// Finally close the current socket
 		PKI_NET_close(connfd);

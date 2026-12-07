@@ -13,11 +13,8 @@
 
 /* Functions */
 
-PKI_X509_OCSP_RESP *make_ocsp_response( PKI_X509_OCSP_REQ *req, 
-						OCSPD_CONFIG *conf );
-
-int ocspd_resp_send_socket(int connfd, PKI_X509_OCSP_RESP *resp, 
-						OCSPD_CONFIG *conf);
+OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *conf);
+int ocspd_resp_send_socket(int connfd, OCSP_RESPONSE *response, OCSPD_CONFIG *conf);
 
 /* ------------------------- Find Functions ---------------------------- */
 

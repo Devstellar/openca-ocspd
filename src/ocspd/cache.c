@@ -5,7 +5,7 @@
 	ASN1_INTEGER		* serialNumber;
 
 	// Cached Response
-	PKI_OCSP_RESP		* response;
+	OCSP_RESPONSE		* response;
 
 	// Time until the response is valid
 	time_t			   expires;
@@ -60,7 +60,7 @@ void OCSPD_CACHE_ENTRY_free(OCSPD_CACHE_ENTRY *e) {
 
 	// Free all internal pointers
 	if (e->serialNumber) ASN1_INTEGER_free(e->serialNumber);
-	if (e->response) PKI_OCSP_RESP_free(e->response);
+	if (e->response) OCSP_RESPONSE_free(e->response);
 
 	// The assumption is that the e->next and e->prev
 	// are handled outside the memory management function,

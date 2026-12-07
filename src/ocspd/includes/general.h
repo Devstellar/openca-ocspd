@@ -130,7 +130,7 @@ typedef struct ca_list_st {
 	PKI_CRED * creds;
 
 	/* Basic Template for the response */
-	PKI_OCSP_RESP * resp_template;
+	OCSP_RESPONSE * resp_template;
 
 	/* CA Cache */
 	OCSPD_CACHE * oc;
