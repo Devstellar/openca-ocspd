@@ -639,6 +639,9 @@ ac_subst_vars='am__EXEEXT_FALSE
 am__EXEEXT_TRUE
 LTLIBOBJS
 LIBOBJS
+ocspd_sbindir
+ocspd_localstatedir
+ocspd_sysconfdir
 openca_prefix
 HAVE_FLOCK_FALSE
 HAVE_FLOCK_TRUE
@@ -13312,6 +13315,27 @@ fi
 
 
 
+
+# Resolve the standard install directories for files that are not read by make.
+ocspd_expand_directory () {
+  case "$1" in
+    '${prefix}'|'${prefix}/'*) printf '%s%s' "$prefix" "${1#'${prefix}'}" ;;
+    '$prefix'|'$prefix/'*) printf '%s%s' "$prefix" "${1#'$prefix'}" ;;
+    '${exec_prefix}'|'${exec_prefix}/'*)
+      printf '%s%s' "$ocspd_exec_prefix" "${1#'${exec_prefix}'}" ;;
+    '$exec_prefix'|'$exec_prefix/'*)
+      printf '%s%s' "$ocspd_exec_prefix" "${1#'$exec_prefix'}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+ocspd_exec_prefix=$prefix
+if test "x$exec_prefix" != xNONE; then
+  ocspd_exec_prefix=$(ocspd_expand_directory "$exec_prefix")
+fi
+ocspd_sysconfdir=$(ocspd_expand_directory "$sysconfdir")
+ocspd_localstatedir=$(ocspd_expand_directory "$localstatedir")
+ocspd_sbindir=$(ocspd_expand_directory "$sbindir")
 
 ac_config_files="$ac_config_files Makefile src/Makefile src/global-vars src/ocspd/Makefile src/ocspd/includes/ocspdv.h docs/Makefile etc/Makefile etc/ocspd etc/ocspd.xml etc/token.d/software.xml etc/token.d/etoken.xml etc/token.d/eracom.xml contrib/openca-ocspd.pc contrib/openca-ocspd.xml contrib/openca-ocspd-common.xml scripts/ocspd-genreq.sh"
 

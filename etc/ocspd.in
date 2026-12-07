@@ -6,10 +6,9 @@
 # description: OpenCA OCSP Responder
 # processname: openca-ocspd
 
-prefix="@prefix@";
-sbin="${prefix}/sbin";
-etc="${prefix}/etc/ocspd";
-run="${prefix}/var/run";
+sbin="@ocspd_sbindir@";
+etc="@ocspd_sysconfdir@/ocspd";
+run="@ocspd_localstatedir@/run";
 
 # Source function library.
 [ -f "/etc/rc.d/init.d/functions" ] && . /etc/rc.d/init.d/functions
@@ -18,7 +17,7 @@ ocspd="${sbin}/ocspd";
 conf="${etc}/ocspd.xml";
 
 memdebug="valgrind"
-memopts="--leak-check=full --show-reachable=yes --show-leak-kinds=definite --trace-children=yes --track-origins=yes --suppressions=${prefix}/etc/ocspd/openssl.sup -v"
+memopts="--leak-check=full --show-reachable=yes --show-leak-kinds=definite --trace-children=yes --track-origins=yes --suppressions=${etc}/openssl.sup -v"
 
 # Check the 
 pidfile="${run}/ocspd.pid";

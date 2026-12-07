@@ -10,6 +10,8 @@ extern "C" {
 # define OCSPD_VERSION_TEXT          "OpenCA OCSPD v@PACKAGE_VERSION@"
 # define OCSPD_BUILD_DATE	     "@TODAY@"
 
+# define OCSPD_DEF_PIDFILE          "@ocspd_localstatedir@/run/ocspd.pid"
+
 #ifdef  __cplusplus
 }
 #endif

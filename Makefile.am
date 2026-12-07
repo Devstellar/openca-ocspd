@@ -88,8 +88,7 @@ test:
 
 install-data-local:
 	@$(NORMAL_INSTALL)
-	@$(mkinstalldirs) $(DESTDIR)$(exec_prefix)/var
-	@$(mkinstalldirs) $(DESTDIR)$(exec_prefix)/var/run
+	$(MKDIR_P) "$(DESTDIR)$(localstatedir)/run"
 
 distclean-local:
 	@rm -rf autom4te.cache

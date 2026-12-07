@@ -410,6 +410,30 @@ AC_SUBST(openca_prefix)
 
 dnl AC_MSG_RESULT([install prefix          : $prefix])
 
+# Resolve the standard install directories for files that are not read by make.
+ocspd_expand_directory () {
+  case "$1" in
+    '${prefix}'|'${prefix}/'*) printf '%s%s' "$prefix" "${1#'${prefix}'}" ;;
+    '$prefix'|'$prefix/'*) printf '%s%s' "$prefix" "${1#'$prefix'}" ;;
+    '${exec_prefix}'|'${exec_prefix}/'*)
+      printf '%s%s' "$ocspd_exec_prefix" "${1#'${exec_prefix}'}" ;;
+    '$exec_prefix'|'$exec_prefix/'*)
+      printf '%s%s' "$ocspd_exec_prefix" "${1#'$exec_prefix'}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+ocspd_exec_prefix=$prefix
+if test "x$exec_prefix" != xNONE; then
+  ocspd_exec_prefix=$(ocspd_expand_directory "$exec_prefix")
+fi
+ocspd_sysconfdir=$(ocspd_expand_directory "$sysconfdir")
+ocspd_localstatedir=$(ocspd_expand_directory "$localstatedir")
+ocspd_sbindir=$(ocspd_expand_directory "$sbindir")
+AC_SUBST(ocspd_sysconfdir)
+AC_SUBST(ocspd_localstatedir)
+AC_SUBST(ocspd_sbindir)
+
 dnl Write Makefiles.
 AC_OUTPUT(
 	Makefile
