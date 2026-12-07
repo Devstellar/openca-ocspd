@@ -116,14 +116,14 @@ int ocspd_reload_crls ( OCSPD_CONFIG *conf ) {
 
 		// Some Info
 		PKI_log(PKI_LOG_INFO, "Reloading CRL for CA [Num: %d (of %d), CA: %s]",
-					i, PKI_STACK_elements(conf->ca_list), a->ca_id );
+					i+1, PKI_STACK_elements(conf->ca_list), a->ca_id );
 
 		// Loads the CRL for the specific CA
 		if (ocspd_load_ca_crl(a, conf) < 0 ) {
 
 			// Logs the error
 			PKI_log_err("Can not reload CRL for CA [Num: %d (of %d), CA: %s]", 
-					i, PKI_STACK_elements(conf->ca_list), a->ca_id );
+					i+1, PKI_STACK_elements(conf->ca_list), a->ca_id );
 
 			// Updates the Error Counter
 			err++;
