@@ -57,7 +57,8 @@ EXTRA_EXAMPLES =
 INCLUDE_DIST = 
 
 EXTRA_DIST = contrib/autogen.sh $(EXTRA_SCRIPTS) $(AUX_DIST) $(INCLUDE_DIST) \
-	$(EXTRA_EXAMPLES) test
+	$(EXTRA_EXAMPLES) test \
+	scripts/ocspd-xml-to-toml docs/toml-migration.md
 
 MAINTAINERCLEANFILES = Makefile.in aclocal.m4 configure \
 	$(AUX_DIST)

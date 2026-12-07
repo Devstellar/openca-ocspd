@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Convert a local OCSPD XML configuration and its software tokens to TOML."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from urllib.parse import urlsplit
+
+
+NAMESPACE = "{http://www.openca.org/openca/pki/1/0/0}"
+INT_MAX = 2**31 - 1
+
+
+class ConversionError(Exception):
+    pass
+
+
+def read_xml(path, root_name, fields, sections=()):
+    root = ET.parse(path).getroot()
+    namespace = NAMESPACE if root.tag.startswith(NAMESPACE) else ""
+    if root.tag != namespace + root_name:
+        raise ConversionError(f"{path}: expected {root_name}")
+
+    result = {}
+
+    def visit(element, prefix=""):
+        seen = set()
+        for child in element:
+            if not child.tag.startswith(namespace):
+                raise ConversionError(f"{path}: unexpected XML namespace")
+            name = prefix + child.tag[len(namespace):]
+            if name in seen:
+                raise ConversionError(f"{path}: repeated {name}")
+            seen.add(name)
+            if name in sections:
+                visit(child, name + "/")
+            elif name in fields and not len(child):
+                value = (child.text or "").strip()
+                if value:
+                    result[name] = value
+            else:
+                raise ConversionError(f"{path}: unsupported field {name}")
+
+    visit(root)
+    return result
+
+
+def required(values, name, source):
+    if name not in values:
+        raise ConversionError(f"{source}: {name} is required")
+    return values[name]
+
+
+def legacy_number(value, name):
+    if not re.fullmatch(r"[+-]?[0-9]+", value):
+        raise ConversionError(f"{name}: expected an integer")
+    result = int(value)
+    if -INT_MAX - 1 <= result <= INT_MAX:
+        return result
+    raise ConversionError(f"{name}: integer outside the supported range")
+
+
+def numeric_flag(value, name):
+    if value.lower() in {"yes", "no", "true", "false"}:
+        # Legacy includeSignerCert, includeIssuerCert and caCompromised use atoi().
+        return False
+    return legacy_number(value, name) != 0
+
+
+def local_path(value, legacy_cwd, option):
+    if value.startswith("file://"):
+        value = value[len("file://"):]
+        if not value or "#" in value:
+            raise ConversionError(f"{option}: file URI must name a file without a selector")
+    elif "://" in value:
+        raise ConversionError(f"{option}: expected a local path")
+    if "\n" in value or "\r" in value or value.startswith("-----BEGIN "):
+        raise ConversionError(f"{option}: expected a file reference")
+    path = Path(value)
+    if not path.is_absolute():
+        if legacy_cwd is None:
+            raise ConversionError(f"{option}: relative path requires --legacy-cwd")
+        path = legacy_cwd / path
+    return str(path)
+
+
+def crl_source(value, legacy_cwd):
+    if value.startswith(("http://", "https://")):
+        url = urlsplit(value)
+        if not url.hostname or url.username is not None or url.fragment:
+            raise ConversionError("crlUrl: expected an HTTP(S) URL without credentials or fragment")
+        return value
+    return local_path(value, legacy_cwd, "crlUrl")
+
+
+def listen_address(value):
+    url = urlsplit(value)
+    if url.scheme != "http" or not url.hostname or url.username is not None or (
+        url.path not in ("", "/") or url.query or url.fragment
+    ):
+        raise ConversionError("bindAddress: expected an HTTP listen address")
+    host = url.hostname
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{host}:{url.port if url.port is not None else 80}"
+
+
+SERVER_FIELDS = {
+    "security/user": "user",
+    "security/group": "group",
+    "network/httpProtocol": "http_version",
+}
+RESPONSE_FIELDS = {
+    "response/digestAlgorithm": "additional_certid_digest",
+    "response/signatureDigestAlgorithm": "signature_digest",
+}
+RESPONSE_FLAGS = {
+    "response/includeSignerCert": "include_signer_cert",
+    "response/includeIssuerCert": "include_issuer_cert",
+}
+ISSUER_FLAGS = {
+    "caCompromised": "compromised",
+    "includeSignerCert": "include_signer_cert",
+    "includeIssuerCert": "include_issuer_cert",
+}
+SERVER_XML = {
+    "general/pkiConfigDir", "general/token", "general/caConfigDir",
+    "general/spawnThreads", "general/pidFile", "general/crlAutoReload",
+    "general/crlCheckValidity", "general/crlReloadExpired",
+    "general/dbUrl", "general/dbPersistant", "security/chrootDir",
+    "network/bindAddress", "network/timeOut", "network/httpBaseURL",
+    "response/maxReqSize", "response/responderIdType",
+    "response/validity/days", "response/validity/mins",
+} | SERVER_FIELDS.keys() | RESPONSE_FIELDS.keys() | RESPONSE_FLAGS.keys()
+ISSUER_XML = {
+    "name", "caCertUrl", "caCertValue", "crlUrl", "serverToken",
+    "serverCertUrl", "pkiConfigDir", "responderIdType",
+} | ISSUER_FLAGS.keys()
+TOKEN_XML = {
+    "name", "type", "hsm", "slot", "cert", "keypair", "cacert", "otherCerts",
+    "trustedCerts", "othercerts", "trustedcerts", "passin", "password",
+}
+
+
+def convert_server(source, legacy_cwd):
+    xml = read_xml(source, "serverConfig", SERVER_XML,
+                   {"general", "security", "network", "response", "response/validity"})
+    for key in ("general/dbUrl", "general/dbPersistant", "network/httpBaseURL"):
+        if key in xml:
+            raise ConversionError(f"{source}: {key} has no supported TOML equivalent")
+
+    server = {"listen": listen_address(xml.get("network/bindAddress", "http://0.0.0.0:2560"))}
+    server.update({new: xml[old] for old, new in SERVER_FIELDS.items() if old in xml})
+    response = {new: xml[old] for old, new in RESPONSE_FIELDS.items() if old in xml}
+    revocation = {}
+
+    for old, new in (("general/pidFile", "pid_file"), ("security/chrootDir", "chroot")):
+        if old in xml:
+            server[new] = local_path(xml[old], legacy_cwd, old)
+    for old, new, table in (
+        ("general/spawnThreads", "threads", server),
+        ("network/timeOut", "timeout_seconds", server),
+        ("response/maxReqSize", "max_request_bytes", response),
+    ):
+        if old in xml:
+            value = legacy_number(xml[old], old)
+            if value > 0:
+                table[new] = value
+    for old, new in (
+        ("general/crlAutoReload", "reload_interval_seconds"),
+        ("general/crlCheckValidity", "validity_check_interval_seconds"),
+    ):
+        if old in xml:
+            revocation[new] = max(0, legacy_number(xml[old], old))
+    if "general/crlReloadExpired" in xml:
+        value = xml["general/crlReloadExpired"]
+        revocation["reload_expired"] = not value.lower().startswith("n")
+    for old, new in RESPONSE_FLAGS.items():
+        if old in xml:
+            response[new] = numeric_flag(xml[old], old)
+    if "response/responderIdType" in xml:
+        value = xml["response/responderIdType"].lower()
+        for name in ("name", "keyid"):
+            if value.startswith(name):
+                response["responder_id"] = name
+                break
+        else:
+            raise ConversionError(f"{source}: unknown responderIdType")
+
+    days_key, minutes_key = "response/validity/days", "response/validity/mins"
+    if days_key in xml or minutes_key in xml:
+        days = legacy_number(xml.get(days_key, "0"), days_key)
+        minutes = legacy_number(xml.get(minutes_key, "0"), minutes_key)
+        seconds = days * 86400 + minutes * 60
+        if days < 0 or minutes < 0 or seconds > INT_MAX:
+            raise ConversionError(f"{source}: response validity outside the supported range")
+        response["validity_seconds"] = seconds
+
+    return xml, {"server": server, "response": response, "revocation": revocation}
+
+
+def convert_token(directory, token_name, legacy_cwd):
+    matches = []
+    for path in sorted((directory / "token.d").iterdir()):
+        if path.suffix != ".xml":
+            continue
+        root = ET.parse(path).getroot()
+        namespace = NAMESPACE if root.tag.startswith(NAMESPACE) else ""
+        if root.tag == namespace + "tokenConfig":
+            name = root.findtext(namespace + "name", "").strip()
+            if name.lower() == token_name.lower():
+                matches.append(path)
+
+    if len(matches) != 1:
+        raise ConversionError(f"{directory / 'token.d'}: expected one token named {token_name!r}")
+    path = matches[0]
+    xml = read_xml(path, "tokenConfig", TOKEN_XML)
+    if xml.get("type", "software").lower() != "software" or xml.get("hsm", "software").lower() != "software":
+        raise ConversionError(f"{path}: only software tokens are supported")
+
+    if "slot" in xml or "password" in xml:
+        raise ConversionError(f"{path}: slot or inline password requires manual migration")
+
+    signer = {}
+    for old, new in (
+        ("cert", "certificate"), ("keypair", "private_key"), ("cacert", "issuer_certificate"),
+        ("otherCerts", "additional_certificates"),
+    ):
+        if old in ("cert", "keypair"):
+            required(xml, old, path)
+        if old in xml:
+            signer[new] = local_path(xml[old], legacy_cwd, old)
+    # libpki's XPath names are case-sensitive. The lower-case spellings
+    # in the shipped software token template were ignored by libpki.
+    if "trustedCerts" in xml:
+        raise ConversionError(f"{path}: trustedCerts requires manual migration")
+    password_source = xml.get("passin", "none")
+    if password_source.lower().startswith("env:") and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", password_source[4:]):
+        signer["passphrase_env"] = password_source[4:]
+    elif password_source.lower() != "none":
+        raise ConversionError(f"{path}: only none or env:NAME is supported for passin")
+    return signer
+
+
+def convert(source, legacy_cwd):
+    root, sections = convert_server(source, legacy_cwd)
+    ca_dir = Path(local_path(required(root, "general/caConfigDir", source), legacy_cwd, "caConfigDir"))
+    pki_dir = required(root, "general/pkiConfigDir", source)
+    signers = {}
+    issuer_ids = set()
+    for path in sorted(ca_dir.iterdir()):
+        if path.suffix != ".xml":
+            continue
+        xml = read_xml(path, "caConfig", ISSUER_XML)
+        identifier = required(xml, "name", path)
+        if identifier in issuer_ids:
+            raise ConversionError(f"{path}: duplicate CA name {identifier!r}")
+        issuer_ids.add(identifier)
+        issuer = {}
+
+        if "caCertValue" in xml:
+            certificate = xml["caCertValue"]
+            if not re.fullmatch(r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----",
+                                certificate):
+                raise ConversionError(f"{path}: caCertValue must contain one PEM certificate")
+            issuer["certificate_pem"] = certificate
+        else:
+            issuer["certificate"] = local_path(required(xml, "caCertUrl", path), legacy_cwd, "caCertUrl")
+        if "crlUrl" not in xml:
+            raise ConversionError(f"{path}: set an explicit crlUrl; certificate CRL distribution points require manual migration")
+        issuer["crl"] = crl_source(xml["crlUrl"], legacy_cwd)
+
+        token_name = xml.get("serverToken", root.get("general/token"))
+        if token_name is None:
+            raise ConversionError(f"{path}: no software signing token configured")
+        if "serverCertUrl" in xml and "serverToken" not in xml:
+            raise ConversionError(f"{path}: per-CA serverCertUrl requires manual migration")
+        directory_string = xml.get("pkiConfigDir", pki_dir) if "serverToken" in xml else pki_dir
+        directory = Path(local_path(directory_string, legacy_cwd, "pkiConfigDir"))
+        token = (directory, token_name.lower())
+        if token not in signers:
+            used_names = {name for name, _ in signers.values()}
+            signer_name = token_name
+            suffix = 2
+            while signer_name in used_names:
+                signer_name = f"{token_name}-{suffix}"
+                suffix += 1
+            signers[token] = signer_name, convert_token(directory, token_name, legacy_cwd)
+        issuer["signer"] = signers[token][0]
+        for old, new in ISSUER_FLAGS.items():
+            if old in xml:
+                issuer[new] = numeric_flag(xml[old], old)
+        sections[("issuers", identifier)] = issuer
+
+    if not issuer_ids:
+        raise ConversionError(f"{ca_dir}: no CA XML files found")
+
+    for name, signer in signers.values():
+        sections[("signers", name)] = signer
+    return sections
+
+
+def quote(text):
+    return json.dumps(text, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def toml(sections):
+    blocks = []
+    for name, values in sections.items():
+        if not values:
+            continue
+        section = ".".join(quote(part) for part in name) if isinstance(name, tuple) else name
+        lines = [f"[{section}]"]
+        for key, value in values.items():
+            encoded = quote(value) if isinstance(value, str) else json.dumps(value)
+            lines.append(f"{key} = {encoded}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks) + "\n"
+
+
+def write_candidate(path, text):
+    # Publish only a complete file. Linking refuses an existing path, even a symlink.
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8") as output:
+        output.write(text)
+        output.flush()
+        os.link(output.name, path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("xml", type=Path, help="legacy ocspd.xml")
+    parser.add_argument("--legacy-cwd", type=Path, help="working directory used by the legacy service")
+    parser.add_argument("-o", "--output", type=Path, help="new TOML file (default: standard output)")
+    args = parser.parse_args()
+    base = args.legacy_cwd.absolute() if args.legacy_cwd else None
+    try:
+        converted = toml(convert(args.xml, base))
+        if args.output is None:
+            sys.stdout.write(converted)
+        else:
+            write_candidate(args.output, converted)
+    except (ConversionError, ET.ParseError, OSError, ValueError) as error:
+        print(f"ocspd-xml-to-toml: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
