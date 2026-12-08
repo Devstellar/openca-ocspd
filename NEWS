@@ -16,5 +16,7 @@ OpenCA OCSPD 4.0.0
   replacement fails, and support periodic refresh and SIGHUP reload.
   The legacy profile returns tryLater when a known issuer's CRL is unavailable.
 - Print the built version with ocspd --version or ocspd -V.
+- Include the client IP in request logs. The optional trusted_proxies
+  setting accepts X-Real-IP from explicitly trusted reverse proxies.
 - Respect the configured install directories and preserve existing
   configurations during make install.

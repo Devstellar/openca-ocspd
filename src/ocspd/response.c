@@ -103,7 +103,7 @@ static CA_LIST_ENTRY *find_issuer(OCSPD_CONFIG *conf, OCSP_CERTID *id)
 
 static int add_status(OCSP_BASICRESP *response, OCSP_CERTID *id, CA_LIST_ENTRY *ca,
 		      ASN1_INTEGER *serial, ASN1_TIME *this_update, ASN1_TIME *next_update,
-		      int verbose)
+		      int verbose, const char *client_log)
 {
 	X509_REVOKED *entry = NULL;
 	const ASN1_TIME *revoked_at = NULL;
@@ -143,7 +143,7 @@ static int add_status(OCSP_BASICRESP *response, OCSP_CERTID *id, CA_LIST_ENTRY *
 		BIGNUM *value = ASN1_INTEGER_to_BN(serial, NULL);
 		char *number = value ? BN_bn2dec(value) : NULL;
 
-		ocspd_log(LOG_INFO, "%s [serial %s]", message, number ? number : "?");
+		ocspd_log(LOG_INFO, "%s [serial %s] %s", message, number ? number : "?", client_log);
 		OPENSSL_free(number);
 		BN_free(value);
 	}
@@ -152,7 +152,7 @@ static int add_status(OCSP_BASICRESP *response, OCSP_CERTID *id, CA_LIST_ENTRY *
 
 static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OCSPD_CONFIG *conf,
 				ASN1_TIME *this_update, ASN1_TIME *next_update,
-				struct response_signer *signer)
+				struct response_signer *signer, const char *client_log)
 {
 	int count = OCSP_request_onereq_count(request);
 
@@ -167,7 +167,7 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 
 		ca = find_issuer(conf, id);
 		if (!ca && conf->rfc9919) {
-			ocspd_log(LOG_INFO, "Request for non recognized CA");
+			ocspd_log(LOG_INFO, "Request for non recognized CA %s", client_log);
 			return OCSP_RESPONSE_STATUS_UNAUTHORIZED;
 		}
 		if (ca) {
@@ -176,8 +176,8 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 			const char *crl_error = ocspd_crl_error(ca->crl);
 
 			if (crl_error) {
-				ocspd_log(LOG_INFO, "Revocation status unavailable [CA: %s, Error: %s]",
-					ca->ca_id, crl_error);
+				ocspd_log(LOG_INFO, "Revocation status unavailable [CA: %s, Error: %s] %s",
+					ca->ca_id, crl_error, client_log);
 				return conf->rfc9919 ? OCSP_RESPONSE_STATUS_UNAUTHORIZED
 						     : OCSP_RESPONSE_STATUS_TRYLATER;
 			}
@@ -197,7 +197,7 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 			signer->include_issuer |= ca->add_issuer_cert;
 		}
 
-		if (!add_status(basic, id, ca, serial, this_update, next_update, conf->verbose))
+		if (!add_status(basic, id, ca, serial, this_update, next_update, conf->verbose, client_log))
 			return OCSP_RESPONSE_STATUS_INTERNALERROR;
 	}
 	return OCSP_RESPONSE_STATUS_SUCCESSFUL;
@@ -238,7 +238,7 @@ static int read_cache_metadata(struct cache_metadata *cache,
 }
 
 static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *conf,
-					 struct cache_metadata *cache)
+					 struct cache_metadata *cache, const char *client_log)
 {
 	OCSP_BASICRESP *basic;
 	OCSP_RESPONSE *response;
@@ -259,7 +259,7 @@ static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *co
 
 	/* Copy CRL entries into the response while the verified snapshot is locked. */
 	pthread_rwlock_rdlock(&conf->crl_lock);
-	status = add_request_statuses(basic, request, conf, this_update, next_update, &signer);
+	status = add_request_statuses(basic, request, conf, this_update, next_update, &signer, client_log);
 	pthread_rwlock_unlock(&conf->crl_lock);
 	if (status != OCSP_RESPONSE_STATUS_SUCCESSFUL)
 		goto done;
@@ -269,10 +269,10 @@ static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *co
 		signer.certificate = conf->default_signer->certificate;
 	}
 	if (!OCSP_copy_nonce(basic, request) || !sign_response(basic, conf, &signer)) {
-		ocspd_log_err("Cannot sign OCSP response or copy its nonce");
+		ocspd_log_err("Cannot sign OCSP response or copy its nonce %s", client_log);
 		status = OCSP_RESPONSE_STATUS_INTERNALERROR;
 	} else if (conf->rfc9919 && !read_cache_metadata(cache, basic, next_update)) {
-		ocspd_log_err("Cannot derive HTTP cache metadata from the OCSP response");
+		ocspd_log_err("Cannot derive HTTP cache metadata from the OCSP response %s", client_log);
 		status = OCSP_RESPONSE_STATUS_INTERNALERROR;
 	}
 
@@ -323,7 +323,7 @@ static int format_rfc9919_cache_headers(char *output, size_t size, const struct 
 int ocspd_respond(struct connection *conn, OCSP_REQUEST *request, OCSPD_CONFIG *conf)
 {
 	struct cache_metadata cache = {0};
-	OCSP_RESPONSE *response = make_ocsp_response(request, conf, &cache);
+	OCSP_RESPONSE *response = make_ocsp_response(request, conf, &cache, conn->client_log);
 	unsigned char *der = NULL;
 	char header[512], date[32], expires[32], cache_headers[256];
 	int success, length, header_length;
@@ -334,7 +334,7 @@ int ocspd_respond(struct connection *conn, OCSP_REQUEST *request, OCSPD_CONFIG *
 	length = i2d_OCSP_RESPONSE(response, &der);
 	OCSP_RESPONSE_free(response);
 	if (length <= 0) {
-		ocspd_log_err("Cannot encode OCSP response");
+		ocspd_log_err("Cannot encode OCSP response %s", conn->client_log);
 		goto done;
 	}
 
@@ -369,7 +369,8 @@ int ocspd_respond(struct connection *conn, OCSP_REQUEST *request, OCSPD_CONFIG *
 	    ocspd_connection_write(conn, header, (size_t)header_length) &&
 	    ocspd_connection_write(conn, der, (size_t)length))
 		result = 1;
-	ocspd_log_debug("OCSP Response Bytes = %d, HTTP Header Bytes = %d", length, header_length);
+	ocspd_log_debug("OCSP Response Bytes = %d, HTTP Header Bytes = %d %s",
+			length, header_length, conn->client_log);
 
 done:
 	OPENSSL_free(der);

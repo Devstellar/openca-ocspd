@@ -15,8 +15,10 @@ static void *serve(void *arg)
 	OCSPD_CONFIG *conf = arg;
 
 	for (;;) {
+		struct sockaddr_storage peer;
+		socklen_t peer_length = sizeof(peer);
 		struct connection conn;
-		int fd = accept(conf->listenfd, NULL, NULL);
+		int fd = accept(conf->listenfd, (struct sockaddr *)&peer, &peer_length);
 		OCSP_REQUEST *request;
 
 		if (fd < 0) {
@@ -26,7 +28,7 @@ static void *serve(void *arg)
 			continue;
 		}
 
-		request = ocspd_connection_init(&conn, fd, conf->max_timeout_secs)
+		request = ocspd_connection_init(&conn, fd, &peer, conf)
 			? ocspd_req_get_socket(&conn, conf) : NULL;
 		if (request) {
 			ocspd_respond(&conn, request, conf);
@@ -35,7 +37,7 @@ static void *serve(void *arg)
 			if (conf->debug) return NULL;
 		} else {
 			close(fd);
-			ocspd_log_debug("Incoming request could not be decoded");
+			ocspd_log_debug("Incoming request could not be decoded %s", conn.client_log);
 		}
 	}
 }

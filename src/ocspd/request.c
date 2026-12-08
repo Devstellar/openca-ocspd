@@ -5,11 +5,13 @@
 
 #include "general.h"
 
+#include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -17,11 +19,59 @@
 
 #define HTTP_HEADER_LIMIT 16384
 
-int ocspd_connection_init(struct connection *conn, int fd, unsigned int timeout)
+/* Store IPv4 as IPv4-mapped IPv6 so a dual-stack socket matches IPv4 entries. */
+static struct in6_addr mapped_ipv4(struct in_addr ipv4)
 {
+	struct in6_addr address = IN6ADDR_ANY_INIT;
+
+	address.s6_addr[10] = address.s6_addr[11] = 0xff;
+	memcpy(address.s6_addr + 12, &ipv4, sizeof(ipv4));
+	return address;
+}
+
+int ocspd_parse_ip(const char *text, struct in6_addr *address)
+{
+	struct in_addr ipv4;
+
+	if (inet_pton(AF_INET, text, &ipv4) != 1)
+		return inet_pton(AF_INET6, text, address) == 1;
+	*address = mapped_ipv4(ipv4);
+	return 1;
+}
+
+static void format_ip(const struct in6_addr *address, char output[INET6_ADDRSTRLEN])
+{
+	if (IN6_IS_ADDR_V4MAPPED(address))
+		inet_ntop(AF_INET, address->s6_addr + 12, output, INET6_ADDRSTRLEN);
+	else
+		inet_ntop(AF_INET6, address, output, INET6_ADDRSTRLEN);
+}
+
+int ocspd_connection_init(struct connection *conn, int fd,
+			  const struct sockaddr_storage *peer, const OCSPD_CONFIG *conf)
+{
+	struct in6_addr address;
+
 	conn->fd = fd;
+	conn->trusted_proxy = 0;
+	strcpy(conn->peer_ip, "unknown");
+	if (peer->ss_family == AF_INET || peer->ss_family == AF_INET6) {
+		if (peer->ss_family == AF_INET)
+			address = mapped_ipv4(((const struct sockaddr_in *)peer)->sin_addr);
+		else
+			address = ((const struct sockaddr_in6 *)peer)->sin6_addr;
+		format_ip(&address, conn->peer_ip);
+
+		for (size_t i = 0; i < conf->trusted_proxy_count; i++) {
+			if (IN6_ARE_ADDR_EQUAL(&address, &conf->trusted_proxies[i])) {
+				conn->trusted_proxy = 1;
+				break;
+			}
+		}
+	}
+	snprintf(conn->client_log, sizeof(conn->client_log), "client_ip=%s", conn->peer_ip);
 	if (clock_gettime(CLOCK_MONOTONIC, &conn->deadline) != 0) return 0;
-	conn->deadline.tv_sec += timeout;
+	conn->deadline.tv_sec += conf->max_timeout_secs;
 	return 1;
 }
 
@@ -153,9 +203,28 @@ static int parse_length(const char *value, size_t max_request, size_t *length)
 	return 1;
 }
 
-static int parse_headers(char *line, size_t max_request, size_t *length)
+static void apply_forwarded_ip(struct connection *conn, char *value)
+{
+	struct in6_addr address;
+	char client_ip[INET6_ADDRSTRLEN] = "unknown";
+	char *end;
+
+	value += strspn(value, " \t");
+	end = value + strlen(value);
+	while (end > value && (end[-1] == ' ' || end[-1] == '\t')) end--;
+	*end = '\0';
+	if (!ocspd_parse_ip(value, &address)) return;
+
+	format_ip(&address, client_ip);
+	snprintf(conn->client_log, sizeof(conn->client_log), "client_ip=%s peer_ip=%s",
+		 client_ip, conn->peer_ip);
+}
+
+static int parse_headers(struct connection *conn, char *line, size_t max_request, size_t *length)
 {
 	int found_length = 0;
+	char *forwarded_ip = NULL;
+	int duplicate_forwarded_ip = 0;
 
 	while (*line) {
 		char *end = strstr(line, "\r\n");
@@ -176,8 +245,14 @@ static int parse_headers(char *line, size_t max_request, size_t *length)
 			if (found_length || !parse_length(colon + 1, max_request, length)) return 0;
 			found_length = 1;
 		}
+		if (conn->trusted_proxy && strcasecmp(line, "X-Real-IP") == 0) {
+			if (forwarded_ip) duplicate_forwarded_ip = 1;
+			forwarded_ip = colon + 1;
+		}
 		line = end + 2;
 	}
+	if (forwarded_ip && !duplicate_forwarded_ip)
+		apply_forwarded_ip(conn, forwarded_ip);
 	return 1;
 }
 
@@ -213,7 +288,7 @@ OCSP_REQUEST *ocspd_req_get_socket(struct connection *conn, const OCSPD_CONFIG *
 	*version++ = '\0';
 
 	if ((strcmp(version, "HTTP/1.0") && strcmp(version, "HTTP/1.1")) ||
-	    !parse_headers(first_line_end + 2, conf->max_req_size, &length))
+	    !parse_headers(conn, first_line_end + 2, conf->max_req_size, &length))
 		return NULL;
 	for (const unsigned char *p = (const unsigned char *)target; *p; p++) {
 		if (*p <= 32 || *p == 127) return NULL;

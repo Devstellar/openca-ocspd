@@ -86,6 +86,34 @@ Apache can forward the OCSP endpoint to an instance on port 2560:
       ProxyPass / http://127.0.0.1:2560/
     </VirtualHost>
 
+Client addresses behind a reverse proxy
+========================================
+
+OCSPD includes client_ip in request logs. Use -v to log certificate status
+with the client address. By default, client_ip is the TCP peer address.
+
+To retain the original client address when Nginx runs on the same host, let
+Nginx replace X-Real-IP with the address it observed:
+
+    location / {
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_pass http://127.0.0.1:2560;
+    }
+
+In the existing [server] section of ocspd.toml, set:
+
+    listen = "127.0.0.1:2560"
+    trusted_proxies = ["127.0.0.1"]
+
+trusted_proxies accepts exact IPv4 and IPv6 addresses. Its default is an
+empty list. OCSPD uses X-Real-IP only from a listed TCP peer and only when
+the request has one such header containing a single valid IP address. In
+that case, it logs the forwarded address as client_ip and the TCP peer as
+peer_ip. A missing, duplicate, or invalid header falls back to the TCP peer.
+
+Only list proxies that replace the header with a verified client address.
+Trusting loopback also trusts other local processes that can connect there.
+
 Signer certificates and CRLs
 ============================
 

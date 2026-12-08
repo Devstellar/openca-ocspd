@@ -6,6 +6,7 @@
 #endif
 #include "ocspdv.h"
 
+#include <netinet/in.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <sys/types.h>
@@ -43,6 +44,8 @@ typedef struct {
 	char *chroot_dir;
 	char *listen_host;
 	char *listen_port;
+	struct in6_addr *trusted_proxies;
+	size_t trusted_proxy_count;
 	const char *http_version;
 	int listenfd;
 	unsigned int max_timeout_secs;
@@ -71,6 +74,9 @@ typedef struct {
 struct connection {
 	int fd;
 	struct timespec deadline;
+	int trusted_proxy;
+	char peer_ip[INET6_ADDRSTRLEN];
+	char client_log[sizeof("client_ip= peer_ip=") + 2 * INET6_ADDRSTRLEN];
 };
 
 extern int ocspd_log_level;
@@ -85,7 +91,9 @@ int ocspd_listen(const OCSPD_CONFIG *conf);
 int ocspd_drop_privileges(const OCSPD_CONFIG *conf);
 int ocspd_run(OCSPD_CONFIG *conf, int ready_fd);
 
-int ocspd_connection_init(struct connection *conn, int fd, unsigned int timeout);
+int ocspd_parse_ip(const char *text, struct in6_addr *address);
+int ocspd_connection_init(struct connection *conn, int fd,
+			  const struct sockaddr_storage *peer, const OCSPD_CONFIG *conf);
 ssize_t ocspd_connection_read(struct connection *conn, void *data, size_t size);
 int ocspd_connection_write(struct connection *conn, const void *data, size_t size);
 OCSP_REQUEST *ocspd_req_get_socket(struct connection *conn, const OCSPD_CONFIG *conf);

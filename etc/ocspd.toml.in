@@ -2,6 +2,8 @@
 # Relative paths are resolved from this configuration file's directory.
 [server]
 listen = "0.0.0.0:2560"
+# Exact IP addresses allowed to supply the client IP in X-Real-IP.
+trusted_proxies = []
 user = "@user@"
 group = "@group@"
 threads = 5

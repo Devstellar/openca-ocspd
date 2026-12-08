@@ -7,6 +7,7 @@ import email.utils
 import functools
 import grp
 import hashlib
+import http.client
 import http.server
 import json
 import os
@@ -314,6 +315,65 @@ def check_version(binary, directory):
         raise RuntimeError(f"Unexpected version output {versions!r}")
 
 
+def check_client_ip(binary, directory):
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+
+    issuer = directory / "ent"
+    candidate = directory / "proxy.toml"
+    config = config_text(port, {"ent": "ent/ca.crl"})
+    args = ocsp_args("sha256") + ["-no_nonce"]
+    openssl(issuer, *args, "-reqout", "request.der")
+    der = (issuer / "request.der").read_bytes()
+    payload = urllib.parse.quote(base64.b64encode(der), safe="")
+    forwarded = (("X-Real-IP", "203.0.113.42"),)
+    peer_log = "client_ip=127.0.0.1"
+    cases = (
+        ("", (((), peer_log), (forwarded, peer_log))),
+        ('trusted_proxies=["127.0.0.2", "::1"]', ((forwarded, peer_log),)),
+        ('trusted_proxies=["127.0.0.1", "::1"]', (
+            ((), peer_log),
+            (forwarded, "client_ip=203.0.113.42 peer_ip=127.0.0.1"),
+            ((("x-real-ip", "2001:0db8::42"),), "client_ip=2001:db8::42 peer_ip=127.0.0.1"),
+            ((("X-Real-IP", "unknown"),), peer_log),
+            ((("X-Real-IP", "203.0.113.42, 203.0.113.43"),), peer_log),
+            (forwarded + forwarded, peer_log),
+        )),
+    )
+    invalid = config.replace("[server]", '[server]\ntrusted_proxies=["localhost"]')
+    candidate.write_text(invalid, encoding="utf-8")
+    result = subprocess.run(
+        [binary, "--check-config", candidate], cwd=directory, capture_output=True, text=True, timeout=5
+    )
+    if not result.returncode or "trusted_proxies" not in result.stderr:
+        raise RuntimeError(result.stdout + result.stderr)
+
+    for setting, requests in cases:
+        candidate.write_text(config.replace("[server]", f"[server]\n{setting}"), encoding="utf-8")
+        with responder(binary, candidate, port) as (_, log):
+            for headers, expected in requests:
+                for method in ("GET", "POST"):
+                    offset = log.stat().st_size
+                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as connection:
+                        connection.putrequest(method, "/" + payload if method == "GET" else "/")
+                        for name, value in headers:
+                            connection.putheader(name, value)
+                        if method == "POST":
+                            connection.putheader("Content-Type", "application/ocsp-request")
+                            connection.putheader("Content-Length", str(len(der)))
+                        connection.endheaders(der if method == "POST" else None)
+                        response = connection.getresponse()
+                        if response.status != 200:
+                            raise RuntimeError(f"Unexpected HTTP status {response.status}")
+                        (issuer / "response.der").write_bytes(response.read())
+                    check_response(openssl(issuer, *args, "-respin", "response.der"), "good")
+                    lines = log.read_bytes()[offset:].decode("utf-8").splitlines()
+                    if not any(line.startswith("valid certificate status ") and line.endswith(" " + expected)
+                               for line in lines):
+                        raise RuntimeError(f"Expected {expected!r} in {lines!r}")
+
+
 def main():
     binary = pathlib.Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as path:
@@ -331,10 +391,12 @@ def main():
             finally:
                 server.shutdown()
                 thread.join()
+        check_client_ip(binary, directory)
         check_rfc9919(binary, directory)
 
     print("OCSP GET and POST, both issuers, revocation, expired CRL and reload verified")
     print("Default RFC 9919 cache headers, config validation, and unauthorized responses verified")
+    print("Direct and proxied client IP logging verified for HTTP GET and POST")
 
 
 if __name__ == "__main__":
