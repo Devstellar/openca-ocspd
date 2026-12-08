@@ -14,11 +14,36 @@ OpenCA OCSPD 4.0.0
   Successful responses include nextUpdate and HTTP cache metadata.
   Their validity ends by the CRL's nextUpdate or the signing certificate's
   expiration, whichever comes first.
-- Verify CRLs before activation, keep the previous verified CRL if a
-  replacement fails, and support periodic refresh and SIGHUP reload.
-  The legacy profile returns tryLater when a known issuer's CRL is unavailable.
 - Print the built version with ocspd --version or ocspd -V.
 - Include the client IP in request logs. The optional trusted_proxies
   setting accepts X-Real-IP from explicitly trusted reverse proxies.
 - Respect the configured install directories and preserve existing
   configurations during make install.
+
+Security and availability
+-------------------------
+
+- Require complete, direct CRLs with a valid issuer signature and validity
+  period. During reload, reject rollbacks using the active CRL's number and
+  thisUpdate. A rejected replacement leaves the active CRL in service until
+  it expires. The first accepted CRL after startup establishes the baseline.
+  Periodic refresh and SIGHUP both use these checks.
+- A CRL that revokes a delegated OCSP signer takes effect immediately on
+  activation. Requests for that issuer receive unsigned unauthorized responses.
+  The legacy profile returns tryLater when a known issuer's CRL is unavailable.
+- Follow up to five CRL redirects within the configured scheme, host, and
+  effective port. The entire chain shares one timeout and a 64 MiB body limit.
+  If a publisher redirects to another origin, configure its final URL.
+- Separate HTTP reads and writes from signing workers. The server admits
+  up to 128 connections by default (server.max_connections). The connection
+  deadline includes queue time and is checked before signing.
+- Validate HTTP header values. HTTP/1.1 requires one valid Host header.
+  HTTP/1.0 accepts requests without Host. Invalid headers receive HTTP 400.
+- Accept up to 16 CertIDs per request by default (response.max_certids).
+  Oversized batches and invalid or repeated nonces receive malformedRequest.
+  A nonce, when present, must contain 1 to 128 octets. Request logging runs
+  after the CRL read lock is released. For serials longer than 20 bytes, the
+  log records their length.
+- In daemon mode, validate the PID directory and file before writing the PID
+  and dropping privileges. For a root-started systemd forking service, see
+  the RuntimeDirectory example in docs/toml-migration.md.

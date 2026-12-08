@@ -29,7 +29,8 @@ the converter. A fresh installation installs a TOML sample
 with file paths to fill in.
 
 For systemd, update the existing unit to pass `-c /etc/ocspd/ocspd.toml`.
-Keep its other options, then reload the unit definitions and restart it.
+For a forking unit that starts OCSPD with `-d`, check the
+[PID directory setup](#systemd-forking-services) before restarting the service.
 Check the service log for `Loaded TOML configuration` and verify OCSP
 responses before retiring the XML.
 
@@ -127,6 +128,42 @@ or system-managed runtime directory owned by root or the starting account.
 The PID file must be a regular, singly linked file owned by the starting
 account. Neither the file nor its containing directory may be writable by
 group or others.
+
+### systemd forking services
+
+For a system unit with `Type=forking`, `PIDFile=/run/ocspd/ocspd.pid`, and
+`ExecStart=/usr/sbin/ocspd -c /etc/ocspd/ocspd.toml -d -v`, set
+`pid_file = "/run/ocspd/ocspd.pid"` in the existing TOML `[server]` table.
+The two PID paths must agree.
+
+When the unit starts OCSPD as root and the TOML selects the `ocspd` user and
+group, OCSPD writes the PID as root before switching to `ocspd`. A directory
+owned by `ocspd`, even with mode `0700`, fails the starting account's ownership
+check and causes a `Cannot write pidfile ...: Permission denied` error.
+
+Save this drop-in as `/etc/systemd/system/ocspd.service.d/runtime-directory.conf`
+(create the directory if needed). Systemd will prepare `/run/ocspd` before each
+start, including after a reboot.
+
+```ini
+[Service]
+RuntimeDirectory=ocspd
+RuntimeDirectoryMode=0700
+```
+
+Run these commands as root to apply the drop-in and check the service.
+
+```sh
+systemctl daemon-reload && systemctl restart ocspd.service
+systemctl show ocspd.service -p ActiveState -p SubState -p MainPID
+stat -c '%U:%G %a %n' /run/ocspd /run/ocspd/ocspd.pid
+cat /run/ocspd/ocspd.pid
+ps -o pid,euser,egroup,args -p "$(systemctl show -p MainPID --value ocspd.service)"
+```
+
+Expect `active/running`, a `root:root` directory with mode `0700`, and a
+`root:root` PID file (normally `0644`, subject to the unit's umask). The file
+contains systemd's `MainPID`. The process itself runs as `ocspd:ocspd`.
 
 ## RFC 9919 response profile
 
