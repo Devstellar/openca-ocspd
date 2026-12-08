@@ -9,11 +9,14 @@
 #include <curl/curl.h>
 
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 int ocspd_log_level = LOG_NOTICE;
@@ -37,15 +40,90 @@ void ocspd_log(int level, const char *format, ...)
 	va_end(args);
 }
 
+static int pid_path_owner(uid_t uid)
+{
+	return uid == 0 || uid == geteuid();
+}
+
+/* Pin each directory. Resolve trusted symlinks such as /var/run through
+ * the same checks as the original path, including their intermediate dirs. */
+static int open_pid_directory(int parent, char *path, unsigned int *links)
+{
+	const int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+	int dir = *path == '/' ? open("/", flags) : dup(parent);
+	char *save = NULL;
+
+	for (char *name = strtok_r(path, "/", &save); dir >= 0 && name;
+	     name = strtok_r(NULL, "/", &save)) {
+		struct stat st;
+		int next = openat(dir, name, flags | O_NOFOLLOW);
+		if (next < 0 && (errno == ELOOP || errno == ENOTDIR)) {
+			char target[PATH_MAX];
+			if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) < 0) goto fail;
+			if (!S_ISLNK(st.st_mode) || !pid_path_owner(st.st_uid) || ++*links > 40) {
+				errno = EACCES;
+				goto fail;
+			}
+			ssize_t len = readlinkat(dir, name, target, sizeof(target));
+			if (len < 0) goto fail;
+			if ((size_t)len == sizeof(target)) { errno = ENAMETOOLONG; goto fail; }
+			target[len] = '\0';
+			next = open_pid_directory(dir, target, links);
+		}
+		if (next < 0) goto fail;
+		close(dir);
+		dir = next;
+		if (fstat(dir, &st) < 0) goto fail;
+		if (!pid_path_owner(st.st_uid) || ((st.st_mode & 0022) && !(st.st_mode & S_ISVTX))) {
+			errno = EACCES;
+			goto fail;
+		}
+	}
+	return dir;
+fail:
+	close(dir);
+	return -1;
+}
+
 static int write_pidfile(const char *path)
 {
-	FILE *file = fopen(path, "w");
+	char *directory = strdup(path);
+	const char *name = strrchr(path, '/');
+	struct stat st;
+	unsigned int links = 0;
+	int dir = -1, fd = -1;
 
-	if (file) {
-		int result = fprintf(file, "%ld\n", (long)getpid());
-		if (fclose(file) == 0 && result > 0) return 1;
+	if (!directory) goto fail;
+	if (*path != '/' || !name[1]) { errno = EINVAL; goto fail; }
+	directory[name - path + 1] = '\0';
+	dir = open_pid_directory(-1, directory, &links);
+	if (dir < 0 || fstat(dir, &st) < 0) goto fail;
+	if (st.st_mode & 0022) { errno = EACCES; goto fail; }
+	/* Avoid opening devices or FIFOs even temporarily. The descriptor check
+	 * below verifies the object that would actually be truncated. */
+	if (fstatat(dir, name + 1, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+		if (!S_ISREG(st.st_mode)) { errno = EINVAL; goto fail; }
+	} else if (errno != ENOENT) {
+		goto fail;
 	}
+	fd = openat(dir, name + 1, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0644);
+	if (fd < 0 || fstat(fd, &st) < 0) goto fail;
+	if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() || (st.st_mode & 0022)) {
+		errno = EACCES;
+		goto fail;
+	}
+	if (ftruncate(fd, 0) < 0 || dprintf(fd, "%ld\n", (long)getpid()) < 0) goto fail;
+	int result = close(fd);
+	fd = -1;
+	if (result < 0) goto fail;
+	close(dir);
+	free(directory);
+	return 1;
+fail:
 	ocspd_log_err("Cannot write pidfile %s: %s", path, strerror(errno));
+	if (fd >= 0) close(fd);
+	if (dir >= 0) close(dir);
+	free(directory);
 	return 0;
 }
 
@@ -129,7 +207,7 @@ int main(int argc, char **argv)
 		ready[0] = -1;
 	}
 
-	if (!write_pidfile(conf->pidfile ? conf->pidfile : OCSPD_DEF_PIDFILE) && daemon)
+	if (daemon && !write_pidfile(conf->pidfile ? conf->pidfile : OCSPD_DEF_PIDFILE))
 		goto fail;
 	if (!ocspd_drop_privileges(conf)) goto fail;
 

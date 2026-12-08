@@ -99,6 +99,8 @@ int ocspd_connection_write(struct connection *conn, const void *data, size_t siz
 OCSP_REQUEST *ocspd_req_get_socket(struct connection *conn, const OCSPD_CONFIG *conf);
 int ocspd_respond(struct connection *conn, OCSP_REQUEST *request, OCSPD_CONFIG *conf);
 
+X509_REVOKED *ocspd_find_revoked(CA_LIST_ENTRY *ca, const ASN1_INTEGER *serial);
+int ocspd_delegated_signer_revoked(CA_LIST_ENTRY *ca, X509 *certificate);
 const char *ocspd_crl_error(const X509_CRL *crl);
 const char *ocspd_validate_crl(X509_CRL *crl, X509 *issuer);
 X509_CRL *ocspd_read_crl(const char *source, unsigned int timeout);

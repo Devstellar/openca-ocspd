@@ -489,6 +489,109 @@ def check_client_ip(binary, directory):
                         raise RuntimeError(f"Expected {expected!r} in {lines!r}")
 
 
+def der(tag, content):
+    length = len(content)
+    if length < 128:
+        prefix = bytes([length])
+    else:
+        size = length.to_bytes((length.bit_length() + 7) // 8, "big")
+        prefix = bytes([0x80 | len(size)]) + size
+    return bytes([tag]) + prefix + content
+
+
+def sequence_content(data):
+    start = 2 + (data[1] & 127 if data[1] & 128 else 0)
+    content = data[start:]
+    if der(0x30, content) != data:
+        raise ValueError("Expected one DER sequence")
+    return content
+
+
+def check_nonce_limits(issuer, url):
+    args = ocsp_args("sha256") + ["-no_nonce"]
+    openssl(issuer, *args, "-reqout", "plain.der")
+    request_list = sequence_content(sequence_content((issuer / "plain.der").read_bytes()))
+    nonce_oid = bytes.fromhex("06092b0601050507300102")
+    for length, repeats in ((0, 1), (1, 1), (32, 1), (127, 1), (128, 1), (129, 1), (32, 2)):
+        nonce = der(4, bytes(range(length)))
+        ext = der(0x30, nonce_oid + der(4, nonce))
+        request = der(0x30, der(0x30, request_list + der(0xa2, der(0x30, ext * repeats))))
+        post = urllib.request.Request(url, data=request, headers={"Content-Type": "application/ocsp-request"})
+        with urllib.request.urlopen(post, timeout=5) as reply:
+            (issuer / "response.der").write_bytes(reply.read())
+        if 1 <= length <= 128 and repeats == 1:
+            output = openssl(issuer, *args, "-respin", "response.der", "-resp_text")
+            check_response(output, "good")
+            if ext not in (issuer / "response.der").read_bytes():
+                raise RuntimeError("Missing echoed nonce")
+        else:
+            result = run_openssl(issuer, "ocsp", "-respin", "response.der")
+            if "malformedrequest" not in (result.stdout + result.stderr).lower():
+                raise RuntimeError(result.stdout + result.stderr)
+
+
+def check_security_controls(binary, directory):
+    directory.mkdir()
+    issuer = directory / "ent"
+    make_pki(issuer, "delegated")
+    make_pki(directory / "vpn", "independent")
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    url = f"http://127.0.0.1:{port}/"
+    candidate = directory / "ocspd.toml"
+    config = config_text(port, {"ent": "ent/ca.crl", "vpn": "vpn/ca.crl"})
+    candidate.write_text(config)
+    pidfile = directory / "ocspd.pid"
+    with responder(binary, candidate, port) as (proc, log):
+        if pidfile.exists():
+            raise RuntimeError("Foreground service created a PID file")
+        check_nonce_limits(issuer, url)
+        openssl(issuer, "ca", "-config", "ca.cnf", "-revoke", "signer.pem")
+        openssl(issuer, "ca", "-config", "ca.cnf", "-gencrl", "-out", "new.crl")
+        install_crl(issuer, "new.crl")
+        reload_crl(proc, log, "Delegated OCSP signer revoked")
+        check_nonauthoritative(issuer, url)
+        check_get(directory / "vpn", url)
+    checked = subprocess.run([binary, "--check-config", candidate], capture_output=True, text=True, timeout=5)
+    if not checked.returncode or "delegated OCSP signer revoked" not in checked.stderr:
+        raise RuntimeError(checked.stdout + checked.stderr)
+    candidate.write_text(config_text(port, {"ent": "ent/ca.crl"}, legacy=True))
+    with responder(binary, candidate, port):
+        check_nonauthoritative(issuer, url)
+        check_nonauthoritative(directory / "vpn", url)
+
+    def daemon():
+        return subprocess.run([binary, "-c", candidate, "-d"], cwd=directory,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+
+    sentinel = directory / "existing"
+    sentinel.write_text("unchanged")
+    pidfile.symlink_to(sentinel)
+    if daemon().returncode == 0 or sentinel.read_text() != "unchanged":
+        raise RuntimeError("Unsafe PID symlink accepted")
+    pidfile.unlink()
+    os.link(sentinel, pidfile)
+    if daemon().returncode == 0 or sentinel.read_text() != "unchanged":
+        raise RuntimeError("Unsafe multiply linked PID file accepted")
+    pidfile.unlink()
+    runtime = directory / "shared-run"
+    runtime.mkdir()
+    runtime.chmod(0o777)
+    candidate.write_text(config.replace('pid_file="ocspd.pid"', 'pid_file="shared-run/ocspd.pid"'))
+    if daemon().returncode == 0 or (runtime / "ocspd.pid").exists():
+        raise RuntimeError("Unsafe PID directory accepted")
+    candidate.write_text(config)
+    pidfile.write_text("999999999\n")
+    if daemon().returncode:
+        raise RuntimeError("Daemon could not replace a stale PID")
+    child = int(pidfile.read_text())
+    try:
+        check_nonauthoritative(issuer, url)
+    finally:
+        os.kill(child, signal.SIGTERM)
+
+
 def main():
     binary = pathlib.Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as path:
@@ -510,12 +613,14 @@ def main():
         check_rfc9919(binary, directory)
         check_response_expiration(binary, directory / "expiration")
         check_crl_admission(binary, directory / "admission")
+        check_security_controls(binary, directory / "security")
 
     print("OCSP GET and POST, both issuers, revocation, expired CRL and reload verified")
     print("Default RFC 9919 cache headers, config validation, and unauthorized responses verified")
     print("Signed nextUpdate and HTTP cache lifetime capped by CRL and signer expiration")
     print("Direct and proxied client IP logging verified for HTTP GET and POST")
     print("CRL scope and monotonic replacement checks preserve revoked status")
+    print("Delegated signer revocation, PID file handling, and nonce limits verified")
 
 
 if __name__ == "__main__":

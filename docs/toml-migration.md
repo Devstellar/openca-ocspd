@@ -115,6 +115,15 @@ The TOML parser is [tomlc17](https://github.com/cktan/tomlc17), release
 `R261116`, commit `bfc5b9cd953daa07d095dc7e893954b2115ee8e0`. The source files
 and [MIT license](../src/ocspd/tomlc17.LICENSE) are included for offline builds.
 
+## PID file
+
+Foreground services (including systemd Type=simple) track the running process
+directly. The `pid_file` setting applies to daemon mode (`-d`). Use a private
+or system-managed runtime directory owned by root or the starting account.
+The PID file must be a regular, singly linked file owned by the starting
+account. Neither the file nor its containing directory may be writable by
+group or others.
+
 ## RFC 9919 response profile
 
 OCSPD uses the RFC 9919 response profile by default. It requires a positive
@@ -122,6 +131,13 @@ response validity (300 seconds when omitted) and responder IDs by key
 (`responder_id = "keyid"`). Normal
 responses include the signer's certificate. The daemon can still answer
 requests that use SHA-1 or SHA-512 CertIDs and echo a requested nonce.
+Both profiles accept one DER-encoded OCSP nonce of 1 through 128 octets.
+Invalid or repeated nonce extensions receive an unsigned `malformedRequest`.
+
+A verified CRL that revokes a delegated signing certificate is activated.
+OCSPD logs the revocation and returns an unsigned `unauthorized` for that
+issuer. Other issuers continue using their own verified data and signers.
+The local configuration check also reports a revoked delegated signer.
 
 If the issuer is unknown or its usable revocation data is unavailable, the
 profile returns an unsigned `unauthorized` response with `Cache-Control:
