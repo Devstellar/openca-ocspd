@@ -68,9 +68,10 @@ def make_pki(directory, label):
         "-CAkey", "ca.key", "-set_serial", "2", "-days", "1", "-out", "leaf.pem",
     )
     (directory / "index").touch()
+    (directory / "crlnumber").write_text("01\n", encoding="ascii")
     (directory / "ca.cnf").write_text(
         "[ca]\ndefault_ca=issuer\n[issuer]\ndatabase=index\ncertificate=ca.pem\n"
-        "private_key=ca.key\ndefault_md=sha256\ndefault_crl_days=1\n",
+        "private_key=ca.key\ndefault_md=sha256\ndefault_crl_days=1\ncrlnumber=crlnumber\n",
         encoding="utf-8",
     )
     openssl(directory, "ca", "-config", "ca.cnf", "-gencrl", "-out", "ca.crl")
@@ -234,6 +235,74 @@ def check_ocsp(binary, directory, source):
         install_crl(vpn, "revoked.crl")
         reload_crl(proc, log, "CRL loaded and activated successfully [CA: vpn, Entries: 1]")
         check_response(openssl(vpn, *ocsp_args("sha512"), "-url", url), "revoked")
+
+
+def check_crl_admission(binary, directory):
+    directory.mkdir()
+    issuer = directory / "ent"
+    make_pki(issuer, "CRL admission")
+    base = (issuer / "ca.cnf").read_text(encoding="utf-8")
+    (issuer / "unnumbered.cnf").write_text(base.replace("crlnumber=crlnumber\n", ""), encoding="utf-8")
+    now = datetime.datetime.now(datetime.timezone.utc)
+
+    def generate(name, number, minutes_ago, extension=None):
+        config = "unnumbered.cnf" if number is None else "ca.cnf"
+        if number is not None:
+            (issuer / "crlnumber").write_text(f"{number:02x}\n", encoding="ascii")
+        options = []
+        if extension:
+            config = "scope.cnf"
+            (issuer / config).write_text(base + "\n[scope]\n" + extension + "\n", encoding="utf-8")
+            options = ["-crlexts", "scope"]
+        stamp = now - datetime.timedelta(minutes=minutes_ago)
+        openssl(issuer, "ca", "-config", config, "-gencrl", "-out", name,
+                "-crl_lastupdate", stamp.strftime("%Y%m%d%H%M%SZ"), *options)
+
+    generate("older.crl", 8, 4)
+    generate("lower-number.crl", 8, 1)
+    generate("same-number.crl", 9, 2)
+    generate("older-date.crl", None, 6)
+    generate("same-date.crl", None, 3)
+    generate("later-unnumbered.crl", None, 1)
+    scope_cases = [
+        ("delta.crl", "2.5.29.27=critical,ASN1:INTEGER:8", "delta CRL"),
+        ("partition.crl", "issuingDistributionPoint=critical,@idp\n[idp]\nonlyuser=TRUE",
+         "issuing distribution point"),
+        ("critical.crl", "1.2.3.4=critical,ASN1:NULL", "critical CRL extension"),
+    ]
+    for name, extension, _ in scope_cases:
+        generate(name, 10, 1, extension)
+    openssl(issuer, "ca", "-config", "ca.cnf", "-revoke", "leaf.pem")
+    generate("current.crl", 9, 3)
+    generate("current-unnumbered.crl", None, 3)
+
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    candidate = directory / "ocspd.toml"
+    candidate.write_text(config_text(port, {"ent": "ent/ca.crl"}), encoding="utf-8")
+    for name, _, message in scope_cases:
+        install_crl(issuer, name)
+        result = subprocess.run([binary, "--check-config", candidate], capture_output=True, text=True, timeout=5)
+        if result.returncode == 0 or message not in result.stderr:
+            raise RuntimeError(result.stdout + result.stderr)
+
+    cases = {
+        "current.crl": [(name, message) for name, _, message in scope_cases] + [
+            ("same-number.crl", "same revision"), ("later-unnumbered.crl", "lost its CRL number"),
+            ("older.crl", "thisUpdate moved backwards"), ("lower-number.crl", "CRL number moved backwards"),
+        ],
+        "current-unnumbered.crl": [("older-date.crl", "backwards"), ("same-date.crl", "same revision")],
+    }
+    url = f"http://127.0.0.1:{port}/"
+    for active, replacements in cases.items():
+        install_crl(issuer, active)
+        with responder(binary, candidate, port) as (proc, log):
+            reload_crl(proc, log, "CRL loaded and activated successfully")
+            for name, message in replacements:
+                install_crl(issuer, name)
+                reload_crl(proc, log, message)
+                check_response(openssl(issuer, *ocsp_args("sha256"), "-url", url), "revoked")
 
 
 def parsed_ocsp_time(output, label):
@@ -440,11 +509,13 @@ def main():
         check_client_ip(binary, directory)
         check_rfc9919(binary, directory)
         check_response_expiration(binary, directory / "expiration")
+        check_crl_admission(binary, directory / "admission")
 
     print("OCSP GET and POST, both issuers, revocation, expired CRL and reload verified")
     print("Default RFC 9919 cache headers, config validation, and unauthorized responses verified")
     print("Signed nextUpdate and HTTP cache lifetime capped by CRL and signer expiration")
     print("Direct and proxied client IP logging verified for HTTP GET and POST")
+    print("CRL scope and monotonic replacement checks preserve revoked status")
 
 
 if __name__ == "__main__":

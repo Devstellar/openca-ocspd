@@ -143,6 +143,40 @@ const char *ocspd_crl_error(const X509_CRL *crl)
 	return NULL;
 }
 
+/* Absence is allowed. A present but invalid number must never fall back to dates. */
+static const char *read_crl_number(X509_CRL *crl, ASN1_INTEGER **number)
+{
+	int critical = -1;
+	*number = X509_CRL_get_ext_d2i(crl, NID_crl_number, &critical, NULL);
+	if (!*number)
+		return critical == -1 ? NULL : "invalid or duplicate CRL number";
+	return ASN1_STRING_type(*number) == V_ASN1_NEG_INTEGER ? "negative CRL number" : NULL;
+}
+
+static const char *check_crl_scope(X509_CRL *crl)
+{
+	for (int i = 0; i < X509_CRL_get_ext_count(crl); i++) {
+		X509_EXTENSION *ext = X509_CRL_get_ext(crl, i);
+		int nid = OBJ_obj2nid(X509_EXTENSION_get_object(ext));
+
+		if (nid == NID_delta_crl) return "delta CRL is not a complete CRL";
+		if (nid == NID_issuing_distribution_point) return "unsupported issuing distribution point";
+		if (X509_EXTENSION_get_critical(ext)) return "unsupported critical CRL extension";
+	}
+
+	STACK_OF(X509_REVOKED) *entries = X509_CRL_get_REVOKED(crl);
+	for (int i = 0; i < sk_X509_REVOKED_num(entries); i++) {
+		const X509_REVOKED *entry = sk_X509_REVOKED_value(entries, i);
+		for (int j = 0; j < X509_REVOKED_get_ext_count(entry); j++) {
+			X509_EXTENSION *ext = X509_REVOKED_get_ext(entry, j);
+			if (OBJ_obj2nid(X509_EXTENSION_get_object(ext)) == NID_certificate_issuer)
+				return "indirect CRL entry is not supported";
+			if (X509_EXTENSION_get_critical(ext)) return "unsupported critical CRL entry extension";
+		}
+	}
+	return NULL;
+}
+
 const char *ocspd_validate_crl(X509_CRL *crl, X509 *issuer)
 {
 	const char *error = ocspd_crl_error(crl);
@@ -154,7 +188,45 @@ const char *ocspd_validate_crl(X509_CRL *crl, X509 *issuer)
 	    !(X509_get_key_usage(issuer) & KU_CRL_SIGN) ||
 	    !key || X509_CRL_verify(crl, key) != 1)
 		return "CRL issuer or signature verification failed";
-	return NULL;
+	error = check_crl_scope(crl);
+	if (error) return error;
+	ASN1_INTEGER *number = NULL;
+	error = read_crl_number(crl, &number);
+	ASN1_INTEGER_free(number);
+	return error;
+}
+
+static const char *check_replacement(X509_CRL *active, X509_CRL *candidate)
+{
+	ASN1_INTEGER *old_number = NULL, *new_number = NULL;
+	const char *error;
+	int order;
+
+	if (!active) return NULL;
+	order = ASN1_TIME_compare(X509_CRL_get0_lastUpdate(candidate), X509_CRL_get0_lastUpdate(active));
+	if (order < 0) return "CRL thisUpdate moved backwards or is invalid";
+	error = read_crl_number(active, &old_number);
+	if (!error) error = read_crl_number(candidate, &new_number);
+	if (!error && old_number) {
+		if (!new_number) {
+			error = "replacement lost its CRL number";
+		} else {
+			order = ASN1_INTEGER_cmp(new_number, old_number);
+			if (order < 0) error = "CRL number moved backwards";
+		}
+	}
+	ASN1_INTEGER_free(old_number);
+	ASN1_INTEGER_free(new_number);
+
+	if (!error && order == 0) {
+		unsigned char a[EVP_MAX_MD_SIZE], b[EVP_MAX_MD_SIZE];
+		unsigned int alen, blen;
+		if (!X509_CRL_digest(active, EVP_sha256(), a, &alen) ||
+		    !X509_CRL_digest(candidate, EVP_sha256(), b, &blen) ||
+		    alen != blen || memcmp(a, b, alen) != 0)
+			return "different CRL at the same revision";
+	}
+	return error;
 }
 
 static int compare_revoked(const X509_REVOKED *const *a, const X509_REVOKED *const *b)
@@ -176,6 +248,8 @@ int ocspd_load_ca_crl(CA_LIST_ENTRY *ca, OCSPD_CONFIG *conf)
 		return 0;
 	}
 	error = ocspd_validate_crl(candidate, ca->ca_cert);
+	/* Startup and the single maintenance thread are the only publishers. */
+	if (!error) error = check_replacement(ca->crl, candidate);
 	if (error) {
 		ocspd_log_err("CRL rejected [CA: %s, Error: %s]", ca->ca_id, error);
 		X509_CRL_free(candidate);
