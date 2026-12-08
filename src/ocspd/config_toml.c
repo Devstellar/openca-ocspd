@@ -31,6 +31,7 @@ static const struct setting root_settings[] = {
 
 static const struct setting server_settings[] = {
 	{"listen", TOML_STRING, 1, 0},
+	{"trusted_proxies", TOML_ARRAY, 0, 0},
 	{"default_signer", TOML_STRING, 0, 0},
 	{"threads", TOML_INT64, 0, 1},
 	{"timeout_seconds", TOML_INT64, 0, 1},
@@ -455,6 +456,24 @@ static int string_setting(toml_datum_t table, const char *key, char **dest,
 	return *dest != NULL;
 }
 
+static int load_trusted_proxies(OCSPD_CONFIG *conf, toml_datum_t proxies)
+{
+	if (proxies.type != TOML_ARRAY || !proxies.u.arr.size) return 1;
+	conf->trusted_proxy_count = (size_t)proxies.u.arr.size;
+	conf->trusted_proxies = calloc(conf->trusted_proxy_count, sizeof(*conf->trusted_proxies));
+	if (!conf->trusted_proxies)
+		return diagnostic("server", "trusted_proxies", "cannot allocate proxy addresses");
+
+	for (size_t i = 0; i < conf->trusted_proxy_count; i++) {
+		toml_datum_t address = proxies.u.arr.elem[i];
+
+		if (address.type != TOML_STRING || strlen(address.u.str.ptr) != (size_t)address.u.str.len ||
+		    !ocspd_parse_ip(address.u.str.ptr, &conf->trusted_proxies[i]))
+			return diagnostic("server", "trusted_proxies", "expected IPv4 or IPv6 literals");
+	}
+	return 1;
+}
+
 static int apply_settings(OCSPD_CONFIG *conf, toml_datum_t root)
 {
 	toml_datum_t server = toml_get(root, "server");
@@ -487,6 +506,7 @@ static int apply_settings(OCSPD_CONFIG *conf, toml_datum_t root)
 	}
 	conf->listen_port = strdup(separator + 1);
 	if (!conf->listen_host || !conf->listen_port) return 0;
+	if (!load_trusted_proxies(conf, toml_get(server, "trusted_proxies"))) return 0;
 
 	conf->max_req_size = (size_t)integer_setting(response, "max_request_bytes", OCSPD_DEFAULT_MAX_REQUEST);
 	value = toml_get(response, "profile");
@@ -656,6 +676,7 @@ void ocspd_free_config(OCSPD_CONFIG *conf)
 	free(conf->chroot_dir);
 	free(conf->listen_host);
 	free(conf->listen_port);
+	free(conf->trusted_proxies);
 	pthread_rwlock_destroy(&conf->crl_lock);
 	free(conf);
 }
