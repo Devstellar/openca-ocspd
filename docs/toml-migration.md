@@ -86,6 +86,19 @@ downloads verify the server certificate and hostname using the system trust
 store. Set `SSL_CERT_FILE` for the process to use an alternate CA bundle.
 The request timeout also bounds a CRL download.
 
+OCSPD uses complete, direct CRLs for each issuer. Delta CRLs, CRLs with an
+issuing distribution point, and entries with a certificate issuer extension
+are rejected. OCSPD also rejects critical CRL or entry extensions it cannot
+process. The same admission rules apply to local files and HTTP downloads.
+
+On reload, the signed CRL may be identical to the active one. A replacement
+must have an equal or later `thisUpdate` and a higher CRL number. If the
+active CRL has no number, a different replacement must have a later
+`thisUpdate`. Once a numbered CRL is active, its replacement must also be
+numbered. A rejection keeps the previous verified list until it expires.
+The comparison uses in-memory state. At startup the first accepted CRL
+establishes a new baseline, so protect the configured source across restarts.
+
 Legacy flags `includeSignerCert`, `includeIssuerCert` and `caCompromised` read a
 numeric value with `atoi`. The converted flags preserve the effective value,
 including `false` for `yes`. Review the generated flags before switching
