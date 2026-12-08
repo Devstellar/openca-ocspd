@@ -113,9 +113,10 @@ requests that use SHA-1 or SHA-512 CertIDs and echo a requested nonce.
 If the issuer is unknown or its usable revocation data is unavailable, the
 profile returns an unsigned `unauthorized` response with `Cache-Control:
 no-store`. Successful responses include `Last-Modified` from the signed
-`producedAt`, `Expires` from the signed `nextUpdate`, a strong SHA-256
-`ETag` of the DER response, and a cache lifetime shorter than the signed
-validity. See [RFC 9919](https://www.rfc-editor.org/rfc/rfc9919.html).
+`producedAt` and a strong SHA-256 `ETag` of the DER response. Each signed
+`nextUpdate` is capped by the CRL's `nextUpdate` and the signing certificate's
+expiration. `Expires` uses the earliest signed `nextUpdate`. The cache
+lifetime ends before that date. See [RFC 9919](https://www.rfc-editor.org/rfc/rfc9919.html).
 
 To select the previous behavior, set `profile = "legacy"` in the
 `[response]` table. This mode permits `responder_id = "name"` and

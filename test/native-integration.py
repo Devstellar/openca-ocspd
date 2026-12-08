@@ -282,7 +282,10 @@ def check_rfc9919(binary, directory):
         output = openssl(ent, *ocsp_args("sha256"), "-no_nonce", "-respin", "response.der", "-resp_text")
         check_response(output, "good")
         produced = parsed_ocsp_time(output, "Produced At")
+        this_update = parsed_ocsp_time(output, "This Update")
         next_update = parsed_ocsp_time(output, "Next Update")
+        if next_update - this_update != datetime.timedelta(seconds=300):
+            raise RuntimeError(output)
         if email.utils.parsedate_to_datetime(headers["Last-Modified"]) != produced:
             raise RuntimeError(headers)
         if email.utils.parsedate_to_datetime(headers["Expires"]) != next_update:
@@ -303,6 +306,49 @@ def check_rfc9919(binary, directory):
     install_crl(ent, "expired.crl")
     with responder(binary, candidate, port):
         check_nonauthoritative(ent, url)
+
+
+def check_response_expiration(binary, directory):
+    directory.mkdir()
+    issuer = directory / "ent"
+    make_pki(issuer, "expiry")
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    candidate = directory / "ocspd.toml"
+    candidate.write_text(config_text(port, {"ent": "ent/ca.crl"}), encoding="utf-8")
+    url = f"http://127.0.0.1:{port}/"
+
+    deadline = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0)
+    deadline += datetime.timedelta(minutes=3)
+    expires = deadline.strftime("%Y%m%d%H%M%SZ")
+    with (issuer / "ca.cnf").open("a", encoding="utf-8") as ca_config:
+        ca_config.write("serial=serial\nnew_certs_dir=.\npolicy=signer_policy\n"
+                        "[signer_policy]\ncommonName=supplied\n")
+    (issuer / "serial").write_text("03\n", encoding="utf-8")
+
+    for limiting_input in ("CRL", "signer certificate"):
+        crl_dates = ("-crl_nextupdate", expires) if limiting_input == "CRL" else ()
+        openssl(issuer, "ca", "-config", "ca.cnf", "-gencrl", "-out", "ca.crl", *crl_dates)
+        if limiting_input == "signer certificate":
+            openssl(
+                issuer, "ca", "-config", "ca.cnf", "-batch", "-notext", "-enddate", expires,
+                "-extfile", "signer.ext", "-in", "signer.csr", "-out", "signer.pem",
+            )
+        with responder(binary, candidate, port):
+            headers, _ = get_response(issuer, url)
+            output = openssl(
+                issuer, *ocsp_args("sha256"), "-no_nonce", "-respin", "response.der", "-resp_text"
+            )
+            check_response(output, "good")
+            if parsed_ocsp_time(output, "Next Update") != deadline:
+                raise RuntimeError(f"Expected nextUpdate to match {limiting_input} expiry {deadline}\n{output}")
+            if email.utils.parsedate_to_datetime(headers["Expires"]) != deadline:
+                raise RuntimeError(headers)
+            ttl = (deadline - email.utils.parsedate_to_datetime(headers["Date"])).total_seconds()
+            max_age = int(headers["Cache-Control"].split(",", 1)[0].split("=")[1])
+            if not 0 <= max_age < ttl:
+                raise RuntimeError(headers)
 
 
 def check_version(binary, directory):
@@ -393,9 +439,11 @@ def main():
                 thread.join()
         check_client_ip(binary, directory)
         check_rfc9919(binary, directory)
+        check_response_expiration(binary, directory / "expiration")
 
     print("OCSP GET and POST, both issuers, revocation, expired CRL and reload verified")
     print("Default RFC 9919 cache headers, config validation, and unauthorized responses verified")
+    print("Signed nextUpdate and HTTP cache lifetime capped by CRL and signer expiration")
     print("Direct and proxied client IP logging verified for HTTP GET and POST")
 
 

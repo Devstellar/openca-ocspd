@@ -12,6 +12,8 @@ OpenCA OCSPD 4.0.0
 - Apply the RFC 9919 lightweight OCSP responder profile by default.
   Responses without authoritative revocation data use unauthorized.
   Successful responses include nextUpdate and HTTP cache metadata.
+  Their validity ends by the CRL's nextUpdate or the signing certificate's
+  expiration, whichever comes first.
 - Verify CRLs before activation, keep the previous verified CRL if a
   replacement fails, and support periodic refresh and SIGHUP reload.
   The legacy profile returns tryLater when a known issuer's CRL is unavailable.
