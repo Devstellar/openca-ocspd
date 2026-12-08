@@ -4,131 +4,105 @@
                              OpenCA Licensed Software
 =============================================================================
 
-1. General Description
-======================
+OpenCA OCSPD is an Online Certificate Status Protocol responder that uses
+certificate revocation lists (CRLs) to answer queries for one or more issuers.
 
-The OCSP (OnLine Certificate Status Protocol) is becoming ever more supported
-by current clients as it provides an easy way to get a reliable and fast on-
-Line verification of the required certificate(s) status.
+Changes in 4.0
+=============
 
-The provided responder is capable of answering to complex OCSP requests, an
-example of a configuration file and a way to start and make request to the
-responded can be found into the etc/ directory.
+- Implements the RFC 9919 lightweight OCSP responder profile by default.
+  OCSPD serves signed DER responses over HTTP GET and POST, uses ResponderID
+  by key, and includes nextUpdate. Successful responses include Last-Modified,
+  Expires, a strong SHA-256 ETag, and Cache-Control. Requests without
+  authoritative revocation data receive unauthorized with Cache-Control
+  no-store. See https://www.rfc-editor.org/rfc/rfc9919.html.
+- Accepts SHA-1, SHA-256, SHA-384, and SHA-512 OCSP CertIDs by default. The
+  response signature digest is configured independently.
+- Uses OpenSSL 3 directly for OCSP messages, signing, keys, certificates, and
+  CRL verification. libcurl handles CRL downloads over HTTP and HTTPS.
+  LibPKI and libxml2 are no longer required.
+- Reads a single TOML file for server settings, signing certificates, and
+  issuers. The XML-to-TOML converter handles migration from older installs.
+- Verifies CRL issuer, signature, and validity before activating a CRL.
+  A failed replacement leaves the previous verified CRL in service until it
+  expires. CRLs can be refreshed periodically or on SIGHUP.
+- Respects the configured install directories and preserves existing
+  configurations during make install.
+- Provides an integration suite in make check and GitHub Actions that covers
+  multiple signers, revocation, CRL reload, and the RFC 9919 response headers.
 
-To get a full list of the supported command-line options simply call the
-ocspd program with '--help' as an argument:
+See NEWS for release notes.
 
-	$ ocspd --help
-
-
-2. INSTALL
-==========
+Build and install
+=================
 
 Build requirements are a C compiler, Bash, pkg-config, OpenSSL 3.0 or newer,
-and libcurl 7.81 or newer. libcurl handles CRL downloads over HTTP and HTTPS.
-Python 3 is used by the optional XML-to-TOML converter.
+and libcurl 7.81 or newer. Python 3 is used by make check and the XML converter.
 
     CONFIG_SHELL=/bin/bash ./configure --prefix=/usr --sysconfdir=/etc --localstatedir=/var
     make
+    make check
     make install
 
 Set PKG_CONFIG_PATH if the OpenSSL or libcurl pkg-config files are outside
 the default search path.
 
-3. Configuration
-================
+Print the installed version or list the command-line options:
 
-With the paths above, the default configuration is /etc/ocspd/ocspd.toml.
-The installer preserves an existing TOML or XML configuration. Use
-docs/toml-migration.md to convert an older installation and validate the TOML
-before switching the service.
+    ocspd --version
+    ocspd -V
+    ocspd --help
 
-4. OCSP Responder certificate
-=============================
-
-The OCSP Responder must have its own certificate/key pair to be able to build
-and sign the responses. To aceive this you can simply generate a PKCS#10 req
-and upload it to your CA by using the appropriate command. Remember that the
-certificate MUST contain the "OCSPSigning" extension in the extendedKeyUsage
-extension: if requested you'll need to define a new extension file on the ca
-(conf/openssl/extfiles) for the OCSP certificate profile.
-
-The installed ocspd-genreq.sh script uses OpenSSL to create a private key and
-a certificate request under the configured sysconfdir. For an existing
-installation, use your service manager to start or restart OCSPD and pass the
-TOML configuration with -c if you use a custom path.
-
-In order to force CRL reloading for the configured CAs, use the following:
-
-   $ PREFIX/etc/init.d/ocspd reload-crl
-
-5. Reverse Proxy Installation
-=============================
-
-It is possible to install the server behind a full-fledged HTTP server like
-apache. A typical configuration for that would be the OCSP server listening
-on the internal interface (e.g., 127.0.0.1 at port 2560) and the apache web
-server listening on the generic port 80 on the external interface and act
-as a reverse proxy to the OCSP server's interface.
-
-To do that, here's an example configuration of the Apache Web Server:
-
-  <VirtualHost _default_:80>
-
-    Servername ocsp.example.com
-    DocumentRoot /dev/null
-
-    CustomLog /var/log/httpd/testocsp.kyrio.com-access.log combined
-    ErrorLog /var/log/httpd/testocsp.kyrio.com-error.log
-
-    # Just use the ProxyPass option from Apache to redirect the requests
-    # to the OpenCA's OCSP server
-    ProxyPass / http://127.0.0.1:2560
-
-    # Using the RewriteEngine configuration instead of the
-    # ProxyPass is another possibility, here's an example
-    #
-    # RewriteEngine on
-    # RewriteCond %{CONTENT_TYPE} !^application/ocsp-request$
-    # RewriteRule ^/(.*) http://localhost:2560/ [P]
-
-  </VirtualHost>
-
-More information can be found at http://wiki.cacert.org/OcspResponder. However,  
-because of SELinux configuration, you might get an error from Apache when trying
-to connect to the localhost at port 2560. In order to fix that, you need to
-give Apache the possibility to open the connection. This is done by using the
-following command:
-
-  [root@ocsp]# setsebool -P httpd_can_network_connect 1
-
-more on this issue (SELinux) can be found here:
-
-  https://wiki.apache.org/httpd/13PermissionDenied
-
-
-6. Known Bugs
+Configuration
 =============
 
-Since we re-engineered the server, no extensive testing has been perfomed.
-Therefore, we encourage you to report any issue or wrong behavior.
+With the paths above, the default configuration is /etc/ocspd/ocspd.toml.
+Pass -c FILE or set OCSPD_CONF to select a different TOML file. To convert
+XML from a previous installation and validate the generated configuration:
 
-Currently the responder has been tested with Mozilla and it has been reported
-to work correctly.
+    python3 scripts/ocspd-xml-to-toml /etc/ocspd/ocspd.xml -o ./ocspd.candidate.toml
+    ocspd --check-config ./ocspd.candidate.toml
 
+An existing configuration is preserved during installation. The installed
+TOML sample lists the server, signer, issuer, and revocation settings. See
+docs/toml-migration.md for the migration and systemd steps. For deployments
+that need the older response behavior, set profile = "legacy" in [response].
 
-4. Contacts
-===========
+HTTP transport
+==============
 
-If you have further questions, please, contact the OpenCA team. More infos on
-OpenCA LABS and OpenCA Team can be found at http://www.openca.org
+The configured http_version in [server] selects the response version. It
+defaults to "1.0" and also accepts "1.1". OCSPD accepts GET and POST over
+HTTP/1.0 and HTTP/1.1 and closes the connection after each response. POST
+requests use Content-Length. Transfer-Encoding is unsupported on requests.
+RFC 9919 requires HTTP transport and describes GET and POST. See section 6 at
+https://www.rfc-editor.org/rfc/rfc9919.html#section-6.
 
+OCSPD can listen on an internal address behind a reverse proxy. For example,
+Apache can forward the OCSP endpoint to an instance on port 2560:
 
-Enjoy the Open Source Community!
+    <VirtualHost *:80>
+      ServerName ocsp.example.com
+      ProxyPass / http://127.0.0.1:2560/
+    </VirtualHost>
 
+Signer certificates and CRLs
+============================
 
-                                                Dr. Massimiliano Pala
-                                                OpenCA Labs Director
-                                                director@openca.org
+A delegated signing certificate must be issued by the CA it serves and carry
+the id-kp-OCSPSigning extended key usage. The CA can also sign its own OCSP
+responses if its certificate permits digital signatures.
 
+The installed ocspd-genreq.sh script uses OpenSSL to create a private key and
+a certificate request under the configured sysconfdir. Start the server with
+your service manager using the appropriate TOML configuration. Send SIGHUP to
+the running OCSPD process to reload the CRLs for its configured issuers.
 
+Project contacts
+================
+
+Report problems with this fork at:
+https://github.com/Devstellar/openca-ocspd/issues
+
+Information about the original OpenCA project and OpenCA Labs can be found at
+https://www.openca.org/.
