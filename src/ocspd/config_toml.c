@@ -33,6 +33,7 @@ static const struct setting server_settings[] = {
 	{"listen", TOML_STRING, 1, 0},
 	{"trusted_proxies", TOML_ARRAY, 0, 0},
 	{"default_signer", TOML_STRING, 0, 0},
+	{"max_connections", TOML_INT64, 0, 1},
 	{"threads", TOML_INT64, 0, 1},
 	{"timeout_seconds", TOML_INT64, 0, 1},
 	{"http_version", TOML_STRING, 0, 0},
@@ -482,6 +483,7 @@ static int apply_settings(OCSPD_CONFIG *conf, toml_datum_t root)
 	toml_datum_t value;
 	const char *separator, *host;
 
+	conf->max_connections = integer_setting(server, "max_connections", 128);
 	conf->nthreads = integer_setting(server, "threads", conf->nthreads);
 	conf->max_timeout_secs = (unsigned int)integer_setting(
 		server, "timeout_seconds", (int)conf->max_timeout_secs);

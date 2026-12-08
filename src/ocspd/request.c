@@ -9,7 +9,6 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
-#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -75,51 +74,23 @@ int ocspd_connection_init(struct connection *conn, int fd,
 	return 1;
 }
 
-static int wait_for_socket(const struct connection *conn, short events)
+int ocspd_remaining_ms(const struct timespec *deadline, const struct timespec *now)
 {
-	struct pollfd fd = { .fd = conn->fd, .events = events };
-
-	for (;;) {
-		struct timespec now;
-		int64_t remaining;
-		int result;
-
-		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return 0;
-		remaining = ((int64_t)conn->deadline.tv_sec - now.tv_sec) * 1000 +
-			(conn->deadline.tv_nsec - now.tv_nsec) / 1000000;
-		if (remaining <= 0) return 0;
-		result = poll(&fd, 1, remaining > INT_MAX ? INT_MAX : (int)remaining);
-		if (result > 0) return (fd.revents & (events | POLLHUP)) != 0;
-		if (result == 0 || errno != EINTR) return 0;
-	}
+	int64_t seconds = (int64_t)deadline->tv_sec - now->tv_sec;
+	if (seconds < 0) return 0;
+	if (seconds > INT_MAX / 1000 + 1) return INT_MAX;
+	int64_t ns = seconds * 1000000000 +
+		deadline->tv_nsec - now->tv_nsec;
+	if (ns <= 0) return 0;
+	int64_t ms = (ns + 999999) / 1000000;
+	return ms > INT_MAX ? INT_MAX : (int)ms;
 }
 
-ssize_t ocspd_connection_read(struct connection *conn, void *data, size_t size)
+int ocspd_before_deadline(const struct connection *conn)
 {
-	while (wait_for_socket(conn, POLLIN)) {
-		ssize_t result = recv(conn->fd, data, size, MSG_DONTWAIT);
-		if (result >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-			return result;
-	}
-	return -1;
-}
-
-int ocspd_connection_write(struct connection *conn, const void *data, size_t size)
-{
-	const unsigned char *cursor = data;
-
-	while (size) {
-		ssize_t sent;
-
-		if (!wait_for_socket(conn, POLLOUT)) return 0;
-		sent = send(conn->fd, cursor, size, MSG_DONTWAIT);
-		if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
-			continue;
-		if (sent <= 0) return 0;
-		cursor += sent;
-		size -= (size_t)sent;
-	}
-	return 1;
+	struct timespec now;
+	return clock_gettime(CLOCK_MONOTONIC, &now) == 0 &&
+		ocspd_remaining_ms(&conn->deadline, &now) > 0;
 }
 
 static OCSP_REQUEST *decode_der(const unsigned char *data, size_t size)
@@ -256,63 +227,72 @@ static int parse_headers(struct connection *conn, char *line, size_t max_request
 	return 1;
 }
 
-OCSP_REQUEST *ocspd_req_get_socket(struct connection *conn, const OCSPD_CONFIG *conf)
+static int finish_headers(struct connection *conn, struct http_request *input,
+			  size_t end, size_t limit)
 {
-	char buffer[HTTP_HEADER_LIMIT + 1];
-	size_t used = 0, length = 0, buffered;
-	char *headers_end = NULL, *first_line_end, *target, *version;
-	unsigned char *body;
-	OCSP_REQUEST *request = NULL;
+	char *buffer = input->buffer;
+	size_t length = 0, buffered = input->used - end;
+	char *first_line_end, *target, *version;
 
-	while (!headers_end && used < HTTP_HEADER_LIMIT) {
-		ssize_t count = ocspd_connection_read(conn, buffer + used, HTTP_HEADER_LIMIT - used);
-
-		if (count <= 0) return NULL;
-		used += (size_t)count;
-		buffer[used] = '\0';
-		headers_end = strstr(buffer, "\r\n\r\n");
-	}
-	if (!headers_end) return NULL;
-	buffered = used - (size_t)(headers_end + 4 - buffer);
-	/* End the header list without modifying the already-read body. */
-	headers_end[2] = '\0';
-
+	if (memchr(buffer, '\0', end)) return -1;
+	buffer[end - 2] = '\0';
 	first_line_end = strstr(buffer, "\r\n");
-	if (!first_line_end) return NULL;
+	if (!first_line_end) return -1;
 	*first_line_end = '\0';
 	target = strchr(buffer, ' ');
-	if (!target) return NULL;
+	if (!target) return -1;
 	*target++ = '\0';
 	version = strchr(target, ' ');
-	if (!version || target == version) return NULL;
+	if (!version || target == version) return -1;
 	*version++ = '\0';
 
 	if ((strcmp(version, "HTTP/1.0") && strcmp(version, "HTTP/1.1")) ||
-	    !parse_headers(conn, first_line_end + 2, conf->max_req_size, &length))
-		return NULL;
-	for (const unsigned char *p = (const unsigned char *)target; *p; p++) {
-		if (*p <= 32 || *p == 127) return NULL;
+	    !parse_headers(conn, first_line_end + 2, limit, &length))
+		return -1;
+	for (const unsigned char *p = (const unsigned char *)target; *p; p++)
+		if (*p <= 32 || *p == 127) return -1;
+
+	if (strcmp(buffer, "GET") == 0 && length == 0) {
+		input->get_target = target;
+		return 1;
 	}
+	if (strcmp(buffer, "POST") != 0 || !length) return -1;
+	input->body_length = length;
+	input->used = buffered < length ? buffered : length;
+	memmove(buffer, buffer + end, input->used);
+	return input->used == length;
+}
 
-	if (strcmp(buffer, "GET") == 0 && length == 0)
-		return decode_get(target, conf->max_req_size);
-	if (strcmp(buffer, "POST") != 0 || !length)
-		return NULL;
+int ocspd_read_request(struct connection *conn, struct http_request *input, size_t limit)
+{
+	size_t previous = input->used;
+	size_t goal = input->body_length ? input->body_length : HTTP_HEADER_LIMIT;
 
-	if (buffered >= length)
-		return decode_der((const unsigned char *)headers_end + 4, length);
-
-	body = malloc(length);
-	if (!body) return NULL;
-	memcpy(body, headers_end + 4, buffered);
-	while (buffered < length) {
-		ssize_t count = ocspd_connection_read(conn, body + buffered, length - buffered);
-		if (count <= 0) goto done;
-		buffered += (size_t)count;
+	if (previous == input->capacity) {
+		size_t capacity = previous ? previous * 2 : 2048;
+		if (capacity > goal) capacity = goal;
+		char *buffer = realloc(input->buffer, capacity);
+		if (!buffer) return -1;
+		input->buffer = buffer;
+		input->capacity = capacity;
 	}
-	request = decode_der(body, length);
+	size_t available = input->capacity < goal ? input->capacity : goal;
+	ssize_t count = recv(conn->fd, input->buffer + previous, available - previous, MSG_DONTWAIT);
+	if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+		return 0;
+	if (count <= 0) return -1;
+	input->used += (size_t)count;
+	if (input->body_length) return input->used == goal;
 
-done:
-	free(body);
-	return request;
+	/* The delimiter can straddle two reads. Each byte is visited at most four times. */
+	for (size_t i = previous > 3 ? previous - 3 : 0; i + 4 <= input->used; i++)
+		if (memcmp(input->buffer + i, "\r\n\r\n", 4) == 0)
+			return finish_headers(conn, input, i + 4, limit);
+	return input->used == HTTP_HEADER_LIMIT ? -1 : 0;
+}
+
+OCSP_REQUEST *ocspd_decode_request(const struct http_request *input, size_t limit)
+{
+	if (input->get_target) return decode_get(input->get_target, limit);
+	return decode_der((unsigned char *)input->buffer, input->body_length);
 }

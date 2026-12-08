@@ -78,6 +78,16 @@ requests use Content-Length. Transfer-Encoding is unsupported on requests.
 RFC 9919 requires HTTP transport and describes GET and POST. See section 6 at
 https://www.rfc-editor.org/rfc/rfc9919.html#section-6.
 
+A nonblocking HTTP loop reads requests and sends responses. The threads
+setting selects the number of workers that decode complete OCSP requests and
+sign responses (default 5). A slow reader or writer does not occupy a worker.
+The max_connections setting in [server] bounds the sum of accepted sockets,
+queued requests, signing jobs, and responses being sent, counting each request
+once (default 128). When all slots are occupied, new connections wait in the
+OS listen backlog. The timeout_seconds deadline starts at accept and includes
+queue time. An expired request is skipped before signing. An OpenSSL signature
+already in progress can finish, and its expired response is discarded.
+
 OCSPD can listen on an internal address behind a reverse proxy. For example,
 Apache can forward the OCSP endpoint to an instance on port 2560:
 

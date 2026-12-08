@@ -420,6 +420,33 @@ def check_response_expiration(binary, directory):
                 raise RuntimeError(headers)
 
 
+def check_overlapping_requests(binary, directory):
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    candidate = directory / "overlap.toml"
+    config = config_text(port, {"ent": "ent/ca.crl"})
+    candidate.write_text(config.replace("[server]", "[server]\nthreads=1\nmax_connections=2"))
+    issuer = directory / "ent"
+    args = ocsp_args("sha256") + ["-no_nonce"]
+    openssl(issuer, *args, "-reqout", "overlap.der")
+    body = (issuer / "overlap.der").read_bytes()
+    with responder(binary, candidate, port):
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as first:
+            # One valid POST is still arriving when a second client completes a GET.
+            header = ("POST / HTTP/1.1\r\nHost: localhost\r\n"
+                      f"Content-Type: application/ocsp-request\r\nContent-Length: {len(body)}\r\n\r\n")
+            first.sendall(header.encode("ascii") + body[:1])
+            check_get(issuer, f"http://127.0.0.1:{port}/")
+            first.sendall(body[1:])
+            with http.client.HTTPResponse(first) as response:
+                response.begin()
+                if response.status != 200:
+                    raise RuntimeError(f"Unexpected overlapping POST status {response.status}")
+                (issuer / "overlap-response.der").write_bytes(response.read())
+    check_response(openssl(issuer, *args, "-respin", "overlap-response.der"), "good")
+
+
 def check_version(binary, directory):
     env = os.environ | {"OCSPD_CONF": str(directory / "missing.toml")}
     versions = [
@@ -609,6 +636,7 @@ def main():
             finally:
                 server.shutdown()
                 thread.join()
+        check_overlapping_requests(binary, directory)
         check_client_ip(binary, directory)
         check_rfc9919(binary, directory)
         check_response_expiration(binary, directory / "expiration")
@@ -618,6 +646,7 @@ def main():
     print("OCSP GET and POST, both issuers, revocation, expired CRL and reload verified")
     print("Default RFC 9919 cache headers, config validation, and unauthorized responses verified")
     print("Signed nextUpdate and HTTP cache lifetime capped by CRL and signer expiration")
+    print("Overlapping GET and POST verified with a single signing worker")
     print("Direct and proxied client IP logging verified for HTTP GET and POST")
     print("CRL scope and monotonic replacement checks preserve revoked status")
     print("Delegated signer revocation, PID file handling, and nonce limits verified")

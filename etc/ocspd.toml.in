@@ -6,7 +6,9 @@ listen = "0.0.0.0:2560"
 trusted_proxies = []
 user = "@user@"
 group = "@group@"
+# Signing workers and total HTTP connections admitted by the daemon.
 threads = 5
+max_connections = 128
 timeout_seconds = 5
 default_signer = "responder"
 

@@ -51,6 +51,7 @@ typedef struct {
 	unsigned int max_timeout_secs;
 	size_t max_req_size;
 	int nthreads;
+	int max_connections;
 	int verbose;
 	int debug;
 	int testmode;
@@ -94,10 +95,28 @@ int ocspd_run(OCSPD_CONFIG *conf, int ready_fd);
 int ocspd_parse_ip(const char *text, struct in6_addr *address);
 int ocspd_connection_init(struct connection *conn, int fd,
 			  const struct sockaddr_storage *peer, const OCSPD_CONFIG *conf);
-ssize_t ocspd_connection_read(struct connection *conn, void *data, size_t size);
-int ocspd_connection_write(struct connection *conn, const void *data, size_t size);
-OCSP_REQUEST *ocspd_req_get_socket(struct connection *conn, const OCSPD_CONFIG *conf);
-int ocspd_respond(struct connection *conn, OCSP_REQUEST *request, OCSPD_CONFIG *conf);
+int ocspd_remaining_ms(const struct timespec *deadline, const struct timespec *now);
+
+int ocspd_before_deadline(const struct connection *conn);
+
+struct http_request {
+	char *buffer;
+	size_t used, capacity, body_length;
+	const char *get_target;
+};
+
+struct http_response {
+	char header[512];
+	size_t header_length;
+	unsigned char *der;
+	size_t der_length;
+};
+
+/* A read advances one ready socket: -1 invalid/closed, 0 partial, 1 complete. */
+int ocspd_read_request(struct connection *conn, struct http_request *input, size_t limit);
+OCSP_REQUEST *ocspd_decode_request(const struct http_request *input, size_t limit);
+void ocspd_build_response(const struct connection *conn, OCSP_REQUEST *request,
+			 OCSPD_CONFIG *conf, struct http_response *output);
 
 X509_REVOKED *ocspd_find_revoked(CA_LIST_ENTRY *ca, const ASN1_INTEGER *serial);
 int ocspd_delegated_signer_revoked(CA_LIST_ENTRY *ca, X509 *certificate);
