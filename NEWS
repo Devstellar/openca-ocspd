@@ -9,8 +9,12 @@ OpenCA OCSPD 4.0.0
   are no longer required.
 - Accept SHA-1, SHA-256, SHA-384, and SHA-512 OCSP CertIDs by default.
   The response signature digest is configured independently.
-- Verify CRLs before activation, keep the last valid CRL if a
-  replacement fails, and return tryLater when revocation status is
-  unavailable. Support periodic refresh and SIGHUP reload.
+- Apply the RFC 9919 lightweight OCSP responder profile by default.
+  Responses without authoritative revocation data use unauthorized.
+  Successful responses include nextUpdate and HTTP cache metadata.
+- Verify CRLs before activation, keep the previous verified CRL if a
+  replacement fails, and support periodic refresh and SIGHUP reload.
+  The legacy profile returns tryLater when a known issuer's CRL is unavailable.
+- Print the built version with ocspd --version or ocspd -V.
 - Respect the configured install directories and preserve existing
   configurations during make install.

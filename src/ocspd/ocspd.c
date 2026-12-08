@@ -52,7 +52,8 @@ static int write_pidfile(const char *path)
 static void usage(FILE *output)
 {
 	fprintf(output, "Usage: ocspd [-c FILE] [-d] [-v] [-stdout] [-debug] [-testmode]\n"
-			"       ocspd --check-config FILE\n");
+			"       ocspd --check-config FILE\n"
+			"       ocspd --version | -V\n");
 }
 
 int main(int argc, char **argv)
@@ -73,7 +74,10 @@ int main(int argc, char **argv)
 		else if (strcmp(argv[i], "-testmode") == 0) testmode = 1;
 		else if (strcmp(argv[i], "-stdout") == 0) ocspd_log_stdout = 1;
 		else if (strcmp(argv[i], "-d") == 0) daemon = 1;
-		else if (strcmp(argv[i], "--help") == 0) {
+		else if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
+			puts(OCSPD_VERSION_TEXT);
+			return 0;
+		} else if (strcmp(argv[i], "--help") == 0) {
 			usage(stdout);
 			return 0;
 		} else {

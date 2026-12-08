@@ -304,10 +304,21 @@ def check_rfc9919(binary, directory):
         check_nonauthoritative(ent, url)
 
 
+def check_version(binary, directory):
+    env = os.environ | {"OCSPD_CONF": str(directory / "missing.toml")}
+    versions = [
+        subprocess.check_output([binary, option], env=env, text=True, timeout=5).strip()
+        for option in ("--version", "-V")
+    ]
+    if versions[0] != versions[1] or not versions[0].startswith("OpenCA OCSPD v"):
+        raise RuntimeError(f"Unexpected version output {versions!r}")
+
+
 def main():
     binary = pathlib.Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as path:
         directory = pathlib.Path(path)
+        check_version(binary, directory)
         for label in ("ent", "vpn"):
             make_pki(directory / label, label)
 
