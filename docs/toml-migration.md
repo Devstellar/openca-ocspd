@@ -84,7 +84,11 @@ checker requires a local CRL, so check such a candidate using a local copy of
 that CA's published CRL in a separate candidate file. At runtime, HTTPS CRL
 downloads verify the server certificate and hostname using the system trust
 store. Set `SSL_CERT_FILE` for the process to use an alternate CA bundle.
-The request timeout also bounds a CRL download.
+The configured CRL URL sets the permitted origin. OCSPD follows up to five
+redirects with the same scheme, host, and effective port. This includes
+relative redirects. If a publisher moves its CRL to another host or upgrades
+from HTTP to HTTPS, set the issuer's `crl` to the final URL. The download
+timeout and 64 MiB response-body budget apply across the entire chain.
 
 OCSPD uses complete, direct CRLs for each issuer. Delta CRLs, CRLs with an
 issuing distribution point, and entries with a certificate issuer extension

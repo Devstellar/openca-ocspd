@@ -20,6 +20,7 @@ Changes in 4.0
   response signature digest is configured independently.
 - Uses OpenSSL 3 directly for OCSP messages, signing, keys, certificates, and
   CRL verification. libcurl handles CRL downloads over HTTP and HTTPS.
+  CRL redirects must stay on the configured scheme, host, and effective port.
   LibPKI and libxml2 are no longer required.
 - Reads a single TOML file for server settings, signing certificates, and
   issuers. The XML-to-TOML converter handles migration from older installs.

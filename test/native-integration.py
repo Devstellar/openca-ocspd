@@ -16,6 +16,7 @@ import pwd
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -102,11 +103,11 @@ def config_text(port, sources, *, legacy=False):
 
 
 @contextlib.contextmanager
-def responder(binary, candidate, port):
+def responder(binary, candidate, port, *, env=None):
     log_path = candidate.with_suffix(".log")
     with log_path.open("w") as log:
         proc = subprocess.Popen(
-            [binary, "-c", candidate, "-stdout", "-v"], cwd=candidate.parent,
+            [binary, "-c", candidate, "-stdout", "-v"], cwd=candidate.parent, env=env,
             stdout=log, stderr=subprocess.STDOUT,
         )
         try:
@@ -235,6 +236,84 @@ def check_ocsp(binary, directory, source):
         install_crl(vpn, "revoked.crl")
         reload_crl(proc, log, "CRL loaded and activated successfully [CA: vpn, Entries: 1]")
         check_response(openssl(vpn, *ocsp_args("sha512"), "-url", url), "revoked")
+
+
+def check_crl_redirects(binary, directory):
+    directory.mkdir()
+    issuer = directory / "ent"
+    make_pki(issuer, "CRL redirects")
+    openssl(issuer, "ca", "-config", "ca.cnf", "-revoke", "leaf.pem")
+    openssl(issuer, "ca", "-config", "ca.cnf", "-gencrl", "-out", "ca.crl")
+    openssl(issuer, "req", "-new", "-x509", "-newkey", "rsa:2048", "-noenc",
+            "-keyout", "server.key", "-out", "server.pem", "-days", "1",
+            "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost")
+
+    class RedirectHandler(QuietHandler):
+        def do_GET(self):
+            self.server.visits.append(self.path)
+            location = self.server.routes.get(self.path)
+            if location is None:
+                return super().do_GET()
+            codes = {"/start": 300, "/sub/1": 301, "/two": 303, "/three": 307, "/four": 308}
+            self.send_response(codes.get(self.path, 302))
+            body = b"redirect body"
+            self.send_header("Location", location)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    handler = functools.partial(RedirectHandler, directory=issuer)
+    env = os.environ | {"SSL_CERT_FILE": str(issuer / "server.pem"), "no_proxy": "*"}
+    for scheme in ("http", "https"):
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server, socket.socket() as other:
+            if scheme == "https":
+                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                tls.load_cert_chain(issuer / "server.pem", issuer / "server.key")
+                server.socket = tls.wrap_socket(server.socket, server_side=True)
+            other.bind(("127.0.0.1", 0))
+            other.listen()
+            other.setblocking(False)
+            base = f"{scheme}://localhost:{server.server_port}"
+            server.visits = []
+            server.routes = {"/start": "sub/1", "/sub/1": "../two", "/two": base + "/three",
+                             "/three": "/four", "/four": "/ca.crl"}
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                with socket.socket() as reservation:
+                    reservation.bind(("127.0.0.1", 0))
+                    port = reservation.getsockname()[1]
+                candidate = directory / "redirect.toml"
+                candidate.write_text(config_text(port, {"ent": base + "/start"}))
+                args = ocsp_args("sha256") + ["-url", f"http://127.0.0.1:{port}/"]
+                with responder(binary, candidate, port, env=env) as (proc, log):
+                    check_response(openssl(issuer, *args), "revoked")
+                    if server.visits != ["/start", "/sub/1", "/two", "/three", "/four", "/ca.crl"]:
+                        raise RuntimeError(f"Unexpected CRL redirect chain {server.visits}")
+                    opposite = "http" if scheme == "https" else "https"
+                    for location, message in (
+                        (f"//localhost:{other.getsockname()[1]}/ca.crl", "different origin"),
+                        (f"{scheme}://127.0.0.1:{server.server_port}/ca.crl", "different origin"),
+                        (f"{opposite}://localhost:{server.server_port}/ca.crl", "different origin"),
+                        ("/extra", "exceeded five redirects"),
+                    ):
+                        server.routes["/four"] = location
+                        server.routes["/extra"] = "/ca.crl"
+                        server.visits.clear()
+                        reload_crl(proc, log, message)
+                        check_response(openssl(issuer, *args), "revoked")
+                        if "/ca.crl" in server.visits:
+                            raise RuntimeError("CRL fetched after rejected redirect")
+                    try:
+                        connection, _ = other.accept()
+                    except BlockingIOError:
+                        pass
+                    else:
+                        connection.close()
+                        raise RuntimeError("CRL client connected to a different port")
+            finally:
+                server.shutdown()
+                thread.join()
 
 
 def check_crl_admission(binary, directory):
@@ -700,6 +779,7 @@ def main():
         check_input_limits(binary, directory)
         check_rfc9919(binary, directory)
         check_response_expiration(binary, directory / "expiration")
+        check_crl_redirects(binary, directory / "redirects")
         check_crl_admission(binary, directory / "admission")
         check_security_controls(binary, directory / "security")
 
@@ -709,6 +789,7 @@ def main():
     print("Overlapping GET and POST verified with a single signing worker")
     print("HTTP/1.0 and HTTP/1.1 headers, OCSP batch limits, and bounded serial logging verified")
     print("Direct and proxied client IP logging verified for HTTP GET and POST")
+    print("HTTP and HTTPS CRL redirects stay on origin and preserve revoked status on failure")
     print("CRL scope and monotonic replacement checks preserve revoked status")
     print("Delegated signer revocation, PID file handling, and nonce limits verified")
 
