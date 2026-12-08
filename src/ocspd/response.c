@@ -280,8 +280,9 @@ static int valid_request_nonce(OCSP_REQUEST *request)
 }
 
 static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *conf,
-					 struct cache_metadata *cache, const char *client_log)
+					 struct cache_metadata *cache, const struct connection *conn)
 {
+	const char *client_log = conn->client_log;
 	OCSP_BASICRESP *basic;
 	OCSP_RESPONSE *response;
 	ASN1_TIME *this_update;
@@ -303,11 +304,18 @@ static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *co
 
 	/* Copy CRL entries into the response while the verified snapshot is locked. */
 	pthread_rwlock_rdlock(&conf->crl_lock);
-	status = add_request_statuses(basic, request, conf, this_update, next_update, &signer, client_log);
+	if (ocspd_before_deadline(conn))
+		status = add_request_statuses(basic, request, conf, this_update, next_update, &signer, client_log);
+	else
+		status = OCSP_RESPONSE_STATUS_TRYLATER;
 	pthread_rwlock_unlock(&conf->crl_lock);
 	if (status != OCSP_RESPONSE_STATUS_SUCCESSFUL)
 		goto done;
 
+	if (!ocspd_before_deadline(conn)) {
+		status = OCSP_RESPONSE_STATUS_TRYLATER;
+		goto done;
+	}
 	if (!OCSP_copy_nonce(basic, request) || !sign_response(basic, conf, &signer)) {
 		ocspd_log_err("Cannot sign OCSP response or copy its nonce %s", client_log);
 		status = OCSP_RESPONSE_STATUS_INTERNALERROR;
@@ -361,16 +369,16 @@ static int format_rfc9919_cache_headers(char *output, size_t size, const struct 
 	return written > 0 && (size_t)written < size;
 }
 
-int ocspd_respond(struct connection *conn, OCSP_REQUEST *request, OCSPD_CONFIG *conf)
+void ocspd_build_response(const struct connection *conn, OCSP_REQUEST *request,
+			 OCSPD_CONFIG *conf, struct http_response *output)
 {
 	struct cache_metadata cache = {0};
-	OCSP_RESPONSE *response = make_ocsp_response(request, conf, &cache, conn->client_log);
+	OCSP_RESPONSE *response = make_ocsp_response(request, conf, &cache, conn);
 	unsigned char *der = NULL;
-	char header[512], date[32], expires[32], cache_headers[256];
+	char date[32], expires[32], cache_headers[256];
 	int success, length, header_length;
-	int result = 0;
 
-	if (!response) return 0;
+	if (!response) return;
 	success = OCSP_response_status(response) == OCSP_RESPONSE_STATUS_SUCCESSFUL;
 	length = i2d_OCSP_RESPONSE(response, &der);
 	OCSP_RESPONSE_free(response);
@@ -396,7 +404,7 @@ int ocspd_respond(struct connection *conn, OCSP_REQUEST *request, OCSPD_CONFIG *
 		}
 	}
 
-	header_length = snprintf(header, sizeof(header),
+	header_length = snprintf(output->header, sizeof(output->header),
 		"HTTP/%s 200 OK\r\n"
 		"Content-Type: application/ocsp-response\r\n"
 		"Content-Transfer-Encoding: Binary\r\n"
@@ -406,14 +414,15 @@ int ocspd_respond(struct connection *conn, OCSP_REQUEST *request, OCSPD_CONFIG *
 		conf->http_version, length, *date ? "Date: " : "", date, *date ? "\r\n" : "",
 		cache_headers);
 
-	if (header_length > 0 && (size_t)header_length < sizeof(header) &&
-	    ocspd_connection_write(conn, header, (size_t)header_length) &&
-	    ocspd_connection_write(conn, der, (size_t)length))
-		result = 1;
+	if (header_length > 0 && (size_t)header_length < sizeof(output->header)) {
+		output->header_length = (size_t)header_length;
+		output->der_length = (size_t)length;
+		output->der = der;
+		der = NULL;
+	}
 	ocspd_log_debug("OCSP Response Bytes = %d, HTTP Header Bytes = %d %s",
 			length, header_length, conn->client_log);
 
 done:
 	OPENSSL_free(der);
-	return result;
 }
