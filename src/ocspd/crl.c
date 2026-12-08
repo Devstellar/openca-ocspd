@@ -53,65 +53,123 @@ static X509_CRL *read_crl_bio(BIO *input)
 	return crl;
 }
 
+struct crl_body {
+	BIO *buffer;
+	size_t remaining;
+};
+
 static size_t append_crl(char *data, size_t size, size_t count, void *output)
 {
-	BIO *body = output;
-	size_t length;
+	struct crl_body *body = output;
+	if (size && count > body->remaining / size) return 0;
+	size_t length = size * count;
+	if (BIO_write(body->buffer, data, (int)length) != (int)length) return 0;
+	body->remaining -= length;
+	return length;
+}
 
-	if (size && count > SIZE_MAX / size) return 0;
-	length = size * count;
-	if (length > CRL_DOWNLOAD_LIMIT - BIO_ctrl_pending(body)) return 0;
-	return BIO_write(body, data, (int)length) == (int)length ? length : 0;
+static int same_url_part(CURLU *origin, CURLU *target, CURLUPart part)
+{
+	char *a = NULL, *b = NULL;
+	unsigned flags = part == CURLUPART_PORT ? CURLU_DEFAULT_PORT : 0;
+	CURLUcode first = curl_url_get(origin, part, &a, flags);
+	CURLUcode second = curl_url_get(target, part, &b, flags);
+	int equal = 0;
+
+	if (first == CURLUE_OK && second == CURLUE_OK) {
+		/* IPv6 interface names are case-sensitive, unlike host and scheme. */
+		equal = part == CURLUPART_ZONEID ? strcmp(a, b) == 0 : curl_strequal(a, b);
+	} else if (part == CURLUPART_ZONEID) {
+		equal = first == CURLUE_NO_ZONEID && second == CURLUE_NO_ZONEID;
+	}
+	curl_free(a);
+	curl_free(b);
+	return equal;
+}
+
+static int same_origin(CURLU *origin, CURLU *target)
+{
+	return same_url_part(origin, target, CURLUPART_SCHEME) &&
+		same_url_part(origin, target, CURLUPART_HOST) &&
+		same_url_part(origin, target, CURLUPART_PORT) &&
+		same_url_part(origin, target, CURLUPART_ZONEID);
 }
 
 static X509_CRL *download_crl(const char *url, unsigned int timeout)
 {
-	BIO *body = BIO_new(BIO_s_mem());
+	struct crl_body body = { .buffer = BIO_new(BIO_s_mem()), .remaining = CRL_DOWNLOAD_LIMIT };
 	CURL *curl = curl_easy_init();
+	CURLU *origin = curl_url(), *target = NULL;
 	X509_CRL *crl = NULL;
-
-	if (!body || !curl) goto done;
-
-	int https = strncmp(url, "https://", 8) == 0;
+	struct timespec deadline;
 	const char *ca_file = getenv("SSL_CERT_FILE");
+
+	if (!body.buffer || !curl || !origin || curl_url_set(origin, CURLUPART_URL, url, 0) ||
+	    clock_gettime(CLOCK_MONOTONIC, &deadline) != 0) goto done;
+	deadline.tv_sec += timeout;
+	target = curl_url_dup(origin);
+	if (!target) goto done;
 #if LIBCURL_VERSION_NUM >= 0x075500
-	if (curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https") ||
-	    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, https ? "https" : "http,https"))
-		goto done;
+	if (curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https")) goto done;
 #else
-	if (curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS)) ||
-	    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS,
-			     (long)(https ? CURLPROTO_HTTPS : (CURLPROTO_HTTP | CURLPROTO_HTTPS))))
-		goto done;
+	if (curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS))) goto done;
 #endif
-	if (curl_easy_setopt(curl, CURLOPT_URL, url) ||
-	    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L) ||
-	    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L) ||
-	    curl_easy_setopt(curl, CURLOPT_TIMEOUT, (long)timeout) ||
+	if (curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L) ||
 	    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) ||
 	    curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L) ||
 	    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) ||
 	    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) ||
-	    curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)CRL_DOWNLOAD_LIMIT) ||
 	    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, append_crl) ||
-	    curl_easy_setopt(curl, CURLOPT_WRITEDATA, body))
+	    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body))
 		goto done;
 	if (ca_file && *ca_file && curl_easy_setopt(curl, CURLOPT_CAINFO, ca_file))
 		goto done;
 
-	CURLcode result = curl_easy_perform(curl);
-	if (result == CURLE_OK) {
-		char *bytes;
-		long length = BIO_get_mem_data(body, &bytes);
-
-		if (length > 0) crl = read_crl_bio(BIO_new_mem_buf(bytes, (int)length));
-	} else {
-		ocspd_log_err("CRL download failed: %s", curl_easy_strerror(result));
+	for (int redirects = 0; ; redirects++) {
+		struct timespec now;
+		long status;
+		char *location = NULL;
+		if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) break;
+		long remaining_ms = ocspd_remaining_ms(&deadline, &now);
+		if (!remaining_ms) {
+			ocspd_log_err("CRL download timed out");
+			break;
+		}
+		if (curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, remaining_ms) ||
+		    curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)body.remaining) ||
+		    curl_easy_setopt(curl, CURLOPT_CURLU, target)) break;
+		CURLcode result = curl_easy_perform(curl);
+		if (result != CURLE_OK) {
+			ocspd_log_err("CRL download failed: %s", curl_easy_strerror(result));
+			break;
+		}
+		if (curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status)) break;
+		if (status >= 200 && status < 300) {
+			char *bytes;
+			long length = BIO_get_mem_data(body.buffer, &bytes);
+			if (length > 0) crl = read_crl_bio(BIO_new_mem_buf(bytes, (int)length));
+			break;
+		}
+		if ((status < 300 || status > 303) && status != 307 && status != 308) break;
+		if (curl_easy_getinfo(curl, CURLINFO_REDIRECT_URL, &location) || !location) break;
+		if (redirects >= 5) {
+			ocspd_log_err("CRL download exceeded five redirects");
+			break;
+		}
+		/* libcurl resolves Location against the previous transfer. Use the same
+		 * parsed URL for the origin check and the next transfer. */
+		if (curl_url_set(target, CURLUPART_URL, location, 0) || !same_origin(origin, target)) {
+			ocspd_log_err("CRL redirect rejected: invalid URL or different origin");
+			break;
+		}
+		if (!body.remaining || BIO_reset(body.buffer) <= 0) break;
 	}
 
 done:
 	if (curl) curl_easy_cleanup(curl);
-	BIO_free(body);
+	curl_url_cleanup(target);
+	curl_url_cleanup(origin);
+	BIO_free(body.buffer);
 	return crl;
 }
 
