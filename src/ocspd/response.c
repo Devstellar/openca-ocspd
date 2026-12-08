@@ -102,7 +102,7 @@ static CA_LIST_ENTRY *find_issuer(OCSPD_CONFIG *conf, OCSP_CERTID *id)
 }
 
 static int add_status(OCSP_BASICRESP *response, OCSP_CERTID *id, CA_LIST_ENTRY *ca,
-		      ASN1_INTEGER *serial, ASN1_TIME *this_update, ASN1_TIME *next_update,
+		      ASN1_INTEGER *serial, ASN1_TIME *this_update, const ASN1_TIME *next_update,
 		      int verbose, const char *client_log)
 {
 	X509_REVOKED *entry = NULL;
@@ -129,7 +129,8 @@ static int add_status(OCSP_BASICRESP *response, OCSP_CERTID *id, CA_LIST_ENTRY *
 		status = V_OCSP_CERTSTATUS_GOOD;
 
 	OCSP_SINGLERESP *single = OCSP_basic_add1_status(response, id, status, reason,
-						       (ASN1_TIME *)revoked_at, this_update, next_update);
+						       (ASN1_TIME *)revoked_at, this_update,
+						       (ASN1_TIME *)next_update);
 	if (!single) return 0;
 
 	if (entry) {
@@ -160,6 +161,7 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 		OCSP_ONEREQ *one = OCSP_request_onereq_get0(request, i);
 		OCSP_CERTID *id = one ? OCSP_onereq_get0_id(one) : NULL;
 		ASN1_INTEGER *serial = NULL;
+		const ASN1_TIME *status_next_update = next_update;
 		CA_LIST_ENTRY *ca;
 
 		if (!id || !OCSP_id_get0_info(NULL, NULL, NULL, &serial, id) || !serial)
@@ -182,11 +184,20 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 						     : OCSP_RESPONSE_STATUS_TRYLATER;
 			}
 			if (!certificate) return OCSP_RESPONSE_STATUS_INTERNALERROR;
-			/* The RFC 9919 profile requires a valid signer certificate. */
-			if (conf->rfc9919 &&
-			    (X509_cmp_current_time(X509_get0_notBefore(certificate)) >= 0 ||
-			     X509_cmp_current_time(X509_get0_notAfter(certificate)) <= 0))
-				return OCSP_RESPONSE_STATUS_UNAUTHORIZED;
+			if (conf->rfc9919) {
+				const ASN1_TIME *crl_expires = X509_CRL_get0_nextUpdate(ca->crl);
+				const ASN1_TIME *signer_expires = X509_get0_notAfter(certificate);
+
+				if (X509_cmp_current_time(X509_get0_notBefore(certificate)) >= 0 ||
+				    X509_cmp_current_time(signer_expires) <= 0)
+					return OCSP_RESPONSE_STATUS_UNAUTHORIZED;
+
+				/* add_status copies the time while the CRL snapshot is locked. */
+				if (ASN1_TIME_compare(crl_expires, status_next_update) == -1)
+					status_next_update = crl_expires;
+				if (ASN1_TIME_compare(signer_expires, status_next_update) == -1)
+					status_next_update = signer_expires;
+			}
 
 			/* A single BasicOCSPResponse has one signature. */
 			if (signer->certificate && X509_cmp(signer->certificate, certificate) != 0)
@@ -197,7 +208,7 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 			signer->include_issuer |= ca->add_issuer_cert;
 		}
 
-		if (!add_status(basic, id, ca, serial, this_update, next_update, conf->verbose, client_log))
+		if (!add_status(basic, id, ca, serial, this_update, status_next_update, conf->verbose, client_log))
 			return OCSP_RESPONSE_STATUS_INTERNALERROR;
 	}
 	return OCSP_RESPONSE_STATUS_SUCCESSFUL;
@@ -218,23 +229,37 @@ static int format_asn1_http_date(char *output, size_t size, const ASN1_TIME *tim
 		strftime(output, size, "%a, %d %b %Y %H:%M:%S GMT", &utc) != 0;
 }
 
-static int read_cache_metadata(struct cache_metadata *cache,
-			       const OCSP_BASICRESP *basic, const ASN1_TIME *next_update)
+static int read_cache_metadata(struct cache_metadata *cache, OCSP_BASICRESP *basic)
 {
-	ASN1_TIME *date = ASN1_TIME_set(NULL, time(NULL));
+	const ASN1_TIME *next_update = NULL;
+	ASN1_TIME *date;
 	int days, seconds;
-	int valid = format_asn1_http_date(cache->date, sizeof(cache->date), date) &&
+	int valid;
+
+	/* HTTP caching applies to the whole response, including every SingleResponse. */
+	for (int i = 0; i < OCSP_resp_count(basic); i++) {
+		ASN1_GENERALIZEDTIME *status_next_update = NULL;
+
+		OCSP_single_get0_status(OCSP_resp_get0(basic, i), NULL, NULL, NULL, &status_next_update);
+		if (!status_next_update) return OCSP_RESPONSE_STATUS_INTERNALERROR;
+		if (!next_update || ASN1_TIME_compare(status_next_update, next_update) == -1)
+			next_update = status_next_update;
+	}
+
+	date = ASN1_TIME_set(NULL, time(NULL));
+	valid = format_asn1_http_date(cache->date, sizeof(cache->date), date) &&
 		format_asn1_http_date(cache->last_modified, sizeof(cache->last_modified),
 				      OCSP_resp_get0_produced_at(basic)) &&
 		format_asn1_http_date(cache->expires, sizeof(cache->expires), next_update) &&
 		ASN1_TIME_diff(&days, &seconds, date, next_update);
 
 	ASN1_TIME_free(date);
-	if (!valid || days < 0 || seconds < 0) return 0;
+	if (!valid) return OCSP_RESPONSE_STATUS_INTERNALERROR;
+	if (days < 0 || seconds < 0 || (days == 0 && seconds == 0))
+		return OCSP_RESPONSE_STATUS_UNAUTHORIZED;
 	/* Give clients a chance to refresh before the signed expiry. */
-	int64_t remaining = (int64_t)days * 86400 + seconds;
-	cache->max_age = remaining > 0 ? remaining - 1 : 0;
-	return 1;
+	cache->max_age = (int64_t)days * 86400 + seconds - 1;
+	return OCSP_RESPONSE_STATUS_SUCCESSFUL;
 }
 
 static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *conf,
@@ -246,14 +271,16 @@ static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *co
 	ASN1_TIME *next_update = NULL;
 	struct response_signer signer = { .include_issuer = conf->add_issuer_cert };
 	int status = OCSP_RESPONSE_STATUS_INTERNALERROR;
+	time_t now;
 
 	if (!request || OCSP_request_onereq_count(request) <= 0)
 		return OCSP_response_create(OCSP_RESPONSE_STATUS_MALFORMEDREQUEST, NULL);
 
 	basic = OCSP_BASICRESP_new();
-	this_update = X509_gmtime_adj(NULL, 0);
+	now = time(NULL);
+	this_update = ASN1_TIME_set(NULL, now);
 	if (conf->response_validity_seconds)
-		next_update = X509_gmtime_adj(NULL, conf->response_validity_seconds);
+		next_update = ASN1_TIME_adj(NULL, now, 0, conf->response_validity_seconds);
 	if (!basic || !this_update || (conf->response_validity_seconds && !next_update))
 		goto done;
 
@@ -271,9 +298,10 @@ static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *co
 	if (!OCSP_copy_nonce(basic, request) || !sign_response(basic, conf, &signer)) {
 		ocspd_log_err("Cannot sign OCSP response or copy its nonce %s", client_log);
 		status = OCSP_RESPONSE_STATUS_INTERNALERROR;
-	} else if (conf->rfc9919 && !read_cache_metadata(cache, basic, next_update)) {
-		ocspd_log_err("Cannot derive HTTP cache metadata from the OCSP response %s", client_log);
-		status = OCSP_RESPONSE_STATUS_INTERNALERROR;
+	} else if (conf->rfc9919) {
+		status = read_cache_metadata(cache, basic);
+		if (status == OCSP_RESPONSE_STATUS_INTERNALERROR)
+			ocspd_log_err("Cannot derive HTTP cache metadata from the OCSP response %s", client_log);
 	}
 
 done:
