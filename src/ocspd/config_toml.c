@@ -575,6 +575,10 @@ static int check_crl(const CA_LIST_ENTRY *issuer, unsigned int timeout)
 	if (!crl)
 		return diagnostic(issuer->ca_id, "crl", "cannot open CRL file or decode its contents");
 	error = ocspd_validate_crl(crl, issuer->ca_cert);
+	X509 *signer = issuer->signer->certificate;
+	if (!error && X509_cmp(issuer->ca_cert, signer) != 0 &&
+	    X509_CRL_get0_by_serial(crl, NULL, X509_get0_serialNumber(signer)) != 0)
+		error = "delegated OCSP signer revoked";
 	X509_CRL_free(crl);
 	return error ? diagnostic(issuer->ca_id, "crl", error) : 1;
 }

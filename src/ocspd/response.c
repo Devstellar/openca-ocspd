@@ -14,6 +14,7 @@
 
 #include <openssl/bn.h>
 #include <openssl/sha.h>
+#include <openssl/x509v3.h>
 
 
 struct response_signer {
@@ -72,22 +73,6 @@ static int sign_response(OCSP_BASICRESP *response, const OCSPD_CONFIG *conf,
 	return !conf->testmode || invalidate_test_signature(response);
 }
 
-static X509_REVOKED *find_revoked(CA_LIST_ENTRY *ca, const ASN1_INTEGER *serial)
-{
-	int low = 0, high = ca->crl_list ? sk_X509_REVOKED_num(ca->crl_list) : 0;
-
-	while (low < high) {
-		int middle = low + (high - low) / 2;
-		X509_REVOKED *revoked = sk_X509_REVOKED_value(ca->crl_list, middle);
-		int order = ASN1_INTEGER_cmp(X509_REVOKED_get0_serialNumber(revoked), serial);
-
-		if (order == 0) return revoked;
-		if (order < 0) low = middle + 1;
-		else high = middle;
-	}
-	return NULL;
-}
-
 static CA_LIST_ENTRY *find_issuer(OCSPD_CONFIG *conf, OCSP_CERTID *id)
 {
 	for (size_t i = 0; i < conf->issuer_count; i++) {
@@ -116,7 +101,7 @@ static int add_status(OCSP_BASICRESP *response, OCSP_CERTID *id, CA_LIST_ENTRY *
 		status = V_OCSP_CERTSTATUS_REVOKED;
 		reason = OCSP_REVOKED_STATUS_CACOMPROMISE;
 		revoked_at = this_update;
-	} else if ((entry = find_revoked(ca, serial)) != NULL) {
+	} else if ((entry = ocspd_find_revoked(ca, serial)) != NULL) {
 		ASN1_ENUMERATED *reason_value = X509_REVOKED_get_ext_d2i(entry, NID_crl_reason, NULL, NULL);
 
 		status = V_OCSP_CERTSTATUS_REVOKED;
@@ -184,6 +169,10 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 						     : OCSP_RESPONSE_STATUS_TRYLATER;
 			}
 			if (!certificate) return OCSP_RESPONSE_STATUS_INTERNALERROR;
+			if (ocspd_delegated_signer_revoked(ca, certificate)) {
+				ocspd_log(LOG_INFO, "Delegated OCSP signer revoked [CA: %s] %s", ca->ca_id, client_log);
+				return OCSP_RESPONSE_STATUS_UNAUTHORIZED;
+			}
 			if (conf->rfc9919) {
 				const ASN1_TIME *crl_expires = X509_CRL_get0_nextUpdate(ca->crl);
 				const ASN1_TIME *signer_expires = X509_get0_notAfter(certificate);
@@ -210,6 +199,19 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 
 		if (!add_status(basic, id, ca, serial, this_update, status_next_update, conf->verbose, client_log))
 			return OCSP_RESPONSE_STATUS_INTERNALERROR;
+	}
+	if (!signer->certificate) {
+		/* Legacy requests for an unknown issuer use the default signer. */
+		signer->token = conf->default_signer;
+		signer->certificate = signer->token->certificate;
+		for (size_t i = 0; i < conf->issuer_count; i++) {
+			CA_LIST_ENTRY *ca = &conf->issuers[i];
+			if (X509_check_issued(ca->ca_cert, signer->certificate) == X509_V_OK &&
+			    ocspd_delegated_signer_revoked(ca, signer->certificate)) {
+				ocspd_log(LOG_INFO, "Default OCSP signer revoked [CA: %s] %s", ca->ca_id, client_log);
+				return OCSP_RESPONSE_STATUS_UNAUTHORIZED;
+			}
+		}
 	}
 	return OCSP_RESPONSE_STATUS_SUCCESSFUL;
 }
@@ -262,6 +264,21 @@ static int read_cache_metadata(struct cache_metadata *cache, OCSP_BASICRESP *bas
 	return OCSP_RESPONSE_STATUS_SUCCESSFUL;
 }
 
+static int valid_request_nonce(OCSP_REQUEST *request)
+{
+	int index = OCSP_REQUEST_get_ext_by_NID(request, NID_id_pkix_OCSP_Nonce, -1);
+	if (index < 0) return 1;
+	if (OCSP_REQUEST_get_ext_by_NID(request, NID_id_pkix_OCSP_Nonce, index) >= 0) return 0;
+
+	/* RFC 9654: extnValue contains one DER OCTET STRING of 1..128 octets. */
+	const ASN1_OCTET_STRING *value = X509_EXTENSION_get_data(OCSP_REQUEST_get_ext(request, index));
+	int size = ASN1_STRING_length(value);
+	const unsigned char *der = ASN1_STRING_get0_data(value);
+	if (size < 3 || size > 131 || der[0] != V_ASN1_OCTET_STRING) return 0;
+	if (size == 131) return der[1] == 0x81 && der[2] == 128;
+	return size <= 129 && der[1] == size - 2;
+}
+
 static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *conf,
 					 struct cache_metadata *cache, const char *client_log)
 {
@@ -273,7 +290,7 @@ static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *co
 	int status = OCSP_RESPONSE_STATUS_INTERNALERROR;
 	time_t now;
 
-	if (!request || OCSP_request_onereq_count(request) <= 0)
+	if (!request || OCSP_request_onereq_count(request) <= 0 || !valid_request_nonce(request))
 		return OCSP_response_create(OCSP_RESPONSE_STATUS_MALFORMEDREQUEST, NULL);
 
 	basic = OCSP_BASICRESP_new();
@@ -291,10 +308,6 @@ static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *co
 	if (status != OCSP_RESPONSE_STATUS_SUCCESSFUL)
 		goto done;
 
-	if (!signer.certificate) {
-		signer.token = conf->default_signer;
-		signer.certificate = conf->default_signer->certificate;
-	}
 	if (!OCSP_copy_nonce(basic, request) || !sign_response(basic, conf, &signer)) {
 		ocspd_log_err("Cannot sign OCSP response or copy its nonce %s", client_log);
 		status = OCSP_RESPONSE_STATUS_INTERNALERROR;

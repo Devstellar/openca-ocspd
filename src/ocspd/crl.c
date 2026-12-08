@@ -229,6 +229,28 @@ static const char *check_replacement(X509_CRL *active, X509_CRL *candidate)
 	return error;
 }
 
+X509_REVOKED *ocspd_find_revoked(CA_LIST_ENTRY *ca, const ASN1_INTEGER *serial)
+{
+	int low = 0, high = ca->crl_list ? sk_X509_REVOKED_num(ca->crl_list) : 0;
+
+	while (low < high) {
+		int middle = low + (high - low) / 2;
+		X509_REVOKED *revoked = sk_X509_REVOKED_value(ca->crl_list, middle);
+		int order = ASN1_INTEGER_cmp(X509_REVOKED_get0_serialNumber(revoked), serial);
+
+		if (order == 0) return revoked;
+		if (order < 0) low = middle + 1;
+		else high = middle;
+	}
+	return NULL;
+}
+
+int ocspd_delegated_signer_revoked(CA_LIST_ENTRY *ca, X509 *certificate)
+{
+	return X509_cmp(ca->ca_cert, certificate) != 0 &&
+		ocspd_find_revoked(ca, X509_get0_serialNumber(certificate)) != NULL;
+}
+
 static int compare_revoked(const X509_REVOKED *const *a, const X509_REVOKED *const *b)
 {
 	return ASN1_INTEGER_cmp(X509_REVOKED_get0_serialNumber(*a),
@@ -278,6 +300,8 @@ int ocspd_load_ca_crl(CA_LIST_ENTRY *ca, OCSPD_CONFIG *conf)
 
 	sk_X509_REVOKED_free(previous_entries);
 	X509_CRL_free(previous_crl);
+	if (ocspd_delegated_signer_revoked(ca, ca->signer->certificate))
+		ocspd_log(LOG_WARNING, "Delegated OCSP signer revoked [CA: %s]", ca->ca_id);
 	ocspd_log(LOG_INFO, "CRL loaded and activated successfully [CA: %s, Entries: %d]",
 		  ca->ca_id, count);
 	return 1;
