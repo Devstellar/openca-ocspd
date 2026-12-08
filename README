@@ -78,6 +78,12 @@ requests use Content-Length. Transfer-Encoding is unsupported on requests.
 RFC 9919 requires HTTP transport and describes GET and POST. See section 6 at
 https://www.rfc-editor.org/rfc/rfc9919.html#section-6.
 
+Supply one Host header for HTTP/1.1. Host is optional for HTTP/1.0.
+Invalid HTTP headers return 400 before OCSP decoding. An OCSP request
+can contain up to 16 CertIDs by default. To change the batch limit set
+max_certids in [response]. An oversized batch gets the unsigned OCSP
+malformedRequest status. Single-certificate clients need no configuration.
+
 A nonblocking HTTP loop reads requests and sends responses. The threads
 setting selects the number of workers that decode complete OCSP requests and
 sign responses (default 5). A slow reader or writer does not occupy a worker.

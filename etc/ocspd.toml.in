@@ -13,6 +13,8 @@ timeout_seconds = 5
 default_signer = "responder"
 
 [response]
+# Maximum number of certificate IDs in one OCSP request.
+max_certids = 16
 signature_digest = "SHA256"
 include_signer_cert = true
 validity_seconds = 300

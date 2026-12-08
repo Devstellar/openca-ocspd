@@ -447,6 +447,65 @@ def check_overlapping_requests(binary, directory):
     check_response(openssl(issuer, *args, "-respin", "overlap-response.der"), "good")
 
 
+def check_http_headers(issuer, port):
+    args = ocsp_args("sha256") + ["-no_nonce"]
+    openssl(issuer, *args, "-reqout", "headers.der")
+    payload = urllib.parse.quote_from_bytes(base64.b64encode((issuer / "headers.der").read_bytes()), safe="")
+    cases = (
+        ("1.0", [], 200),
+        ("1.1", ["Host: localhost"], 200),
+        ("1.1", ["Host: [::1]:2560", "X-Note: a\tb"], 200),
+        ("1.1", [], 400),
+        ("1.1", ["Host: localhost", "Host: localhost"], 400),
+        ("1.1", ["Host: [invalid]"], 400),
+        ("1.0", ["Host: localhost:abc"], 400),
+        ("1.1", ["Host: localhost", "X-Note: a\x7fb"], 400),
+    )
+    for version, fields, expected in cases:
+        lines = [f"GET /{payload} HTTP/{version}", *fields, "", ""]
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+            conn.sendall("\r\n".join(lines).encode("ascii"))
+            with http.client.HTTPResponse(conn) as response:
+                response.begin()
+                body = response.read()
+                if response.status != expected:
+                    raise RuntimeError(f"HTTP/{version} {fields!r}: expected {expected}, got {response.status}")
+                if expected == 200:
+                    (issuer / "response.der").write_bytes(body)
+                    check_response(openssl(issuer, *args, "-respin", "response.der"), "good")
+                elif body or response.headers.get("Cache-Control") != "no-store":
+                    raise RuntimeError("Unexpected HTTP error response")
+
+
+def check_input_limits(binary, directory):
+    issuer = directory / "ent"
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    url = f"http://127.0.0.1:{port}/"
+    candidate = directory / "limits.toml"
+    for limit, legacy in ((16, False), (2, True)):
+        config = config_text(port, {"ent": "ent/ca.crl"}, legacy=legacy)
+        if legacy:
+            config = config.replace("[response]", f"[response]\nmax_certids={limit}")
+        candidate.write_text(config, encoding="utf-8")
+        with responder(binary, candidate, port) as (_, log):
+            if not legacy:
+                check_http_headers(issuer, port)
+            serials = [str(n) for n in range(10, 10 + limit - 1)] + [str(1 << 160)]
+            args = ["ocsp", "-sha256", "-issuer", "ca.pem", "-CAfile", "ca.pem", "-no_nonce", "-url", url]
+            for serial in serials:
+                args.extend(["-serial", serial])
+            output = openssl(issuer, *args)
+            if "Response verify OK" not in output or any(f"{serial}: good" not in output for serial in serials):
+                raise RuntimeError(output)
+            if "[serial omitted, 21 bytes]" not in log.read_text(encoding="utf-8"):
+                raise RuntimeError("Expected bounded serial diagnostic")
+            result = run_openssl(issuer, *args, "-serial", "9")
+            if "malformedrequest" not in (result.stdout + result.stderr).lower():
+                raise RuntimeError("Expected OCSP malformedRequest above batch limit")
+
+
 def check_version(binary, directory):
     env = os.environ | {"OCSPD_CONF": str(directory / "missing.toml")}
     versions = [
@@ -638,6 +697,7 @@ def main():
                 thread.join()
         check_overlapping_requests(binary, directory)
         check_client_ip(binary, directory)
+        check_input_limits(binary, directory)
         check_rfc9919(binary, directory)
         check_response_expiration(binary, directory / "expiration")
         check_crl_admission(binary, directory / "admission")
@@ -647,6 +707,7 @@ def main():
     print("Default RFC 9919 cache headers, config validation, and unauthorized responses verified")
     print("Signed nextUpdate and HTTP cache lifetime capped by CRL and signer expiration")
     print("Overlapping GET and POST verified with a single signing worker")
+    print("HTTP/1.0 and HTTP/1.1 headers, OCSP batch limits, and bounded serial logging verified")
     print("Direct and proxied client IP logging verified for HTTP GET and POST")
     print("CRL scope and monotonic replacement checks preserve revoked status")
     print("Delegated signer revocation, PID file handling, and nonce limits verified")

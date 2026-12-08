@@ -191,8 +191,61 @@ static void apply_forwarded_ip(struct connection *conn, char *value)
 		 client_ip, conn->peer_ip);
 }
 
-static int parse_headers(struct connection *conn, char *line, size_t max_request, size_t *length)
+/* RFC 3986 reg-name and IP-literal syntax. Validate without resolving the host. */
+static int host_char(unsigned char c)
 {
+	return isalnum(c) || strchr("-._~!$&'()*+,;=", c) != NULL;
+}
+
+static int valid_ip_literal(const char *text)
+{
+	struct in6_addr address;
+	if (*text != 'v' && *text != 'V')
+		return inet_pton(AF_INET6, text, &address) == 1;
+	text++;
+	if (!isxdigit((unsigned char)*text)) return 0;
+	while (isxdigit((unsigned char)*text)) text++;
+	if (*text++ != '.' || !*text) return 0;
+	for (; *text; text++)
+		if (!host_char((unsigned char)*text) && *text != ':') return 0;
+	return 1;
+}
+
+static int valid_host(char *value)
+{
+	char *host = value + strspn(value, " \t");
+	char *end = host + strlen(host);
+	while (end > host && (end[-1] == ' ' || end[-1] == '\t')) end--;
+	*end = '\0';
+	if (!*host || *host == ':') return 0;
+	if (*host == '[') {
+		char *bracket = strchr(host, ']');
+		if (!bracket) return 0;
+		*bracket = '\0';
+		if (!valid_ip_literal(host + 1)) return 0;
+		host = bracket + 1;
+	} else {
+		while (*host && *host != ':') {
+			if (*host == '%') {
+				if (!isxdigit((unsigned char)host[1]) || !isxdigit((unsigned char)host[2]))
+					return 0;
+				host += 3;
+			} else {
+				if (!host_char((unsigned char)*host)) return 0;
+				host++;
+			}
+		}
+	}
+	if (!*host) return 1;
+	if (*host++ != ':') return 0;
+	while (isdigit((unsigned char)*host)) host++;
+	return !*host;
+}
+
+static int parse_headers(struct connection *conn, char *line, size_t max_request, size_t *length,
+			 int require_host)
+{
+	int found_host = 0;
 	int found_length = 0;
 	char *forwarded_ip = NULL;
 	int duplicate_forwarded_ip = 0;
@@ -210,7 +263,13 @@ static int parse_headers(struct connection *conn, char *line, size_t max_request
 				return 0;
 		}
 
+		for (const unsigned char *p = (unsigned char *)colon + 1; *p; p++)
+			if ((*p < 32 && *p != '\t') || *p == 127) return 0;
 		*colon = '\0';
+		if (strcasecmp(line, "Host") == 0) {
+			if (found_host || !valid_host(colon + 1)) return 0;
+			found_host = 1;
+		}
 		if (strcasecmp(line, "Transfer-Encoding") == 0) return 0;
 		if (strcasecmp(line, "Content-Length") == 0) {
 			if (found_length || !parse_length(colon + 1, max_request, length)) return 0;
@@ -222,6 +281,7 @@ static int parse_headers(struct connection *conn, char *line, size_t max_request
 		}
 		line = end + 2;
 	}
+	if (require_host && !found_host) return 0;
 	if (forwarded_ip && !duplicate_forwarded_ip)
 		apply_forwarded_ip(conn, forwarded_ip);
 	return 1;
@@ -234,29 +294,29 @@ static int finish_headers(struct connection *conn, struct http_request *input,
 	size_t length = 0, buffered = input->used - end;
 	char *first_line_end, *target, *version;
 
-	if (memchr(buffer, '\0', end)) return -1;
+	if (memchr(buffer, '\0', end)) return HTTP_BAD_REQUEST;
 	buffer[end - 2] = '\0';
 	first_line_end = strstr(buffer, "\r\n");
-	if (!first_line_end) return -1;
+	if (!first_line_end) return HTTP_BAD_REQUEST;
 	*first_line_end = '\0';
 	target = strchr(buffer, ' ');
-	if (!target) return -1;
+	if (!target) return HTTP_BAD_REQUEST;
 	*target++ = '\0';
 	version = strchr(target, ' ');
-	if (!version || target == version) return -1;
+	if (!version || target == version) return HTTP_BAD_REQUEST;
 	*version++ = '\0';
 
 	if ((strcmp(version, "HTTP/1.0") && strcmp(version, "HTTP/1.1")) ||
-	    !parse_headers(conn, first_line_end + 2, limit, &length))
-		return -1;
+	    !parse_headers(conn, first_line_end + 2, limit, &length, strcmp(version, "HTTP/1.1") == 0))
+		return HTTP_BAD_REQUEST;
 	for (const unsigned char *p = (const unsigned char *)target; *p; p++)
-		if (*p <= 32 || *p == 127) return -1;
+		if (*p <= 32 || *p == 127) return HTTP_BAD_REQUEST;
 
 	if (strcmp(buffer, "GET") == 0 && length == 0) {
 		input->get_target = target;
 		return 1;
 	}
-	if (strcmp(buffer, "POST") != 0 || !length) return -1;
+	if (strcmp(buffer, "POST") != 0 || !length) return HTTP_BAD_REQUEST;
 	input->body_length = length;
 	input->used = buffered < length ? buffered : length;
 	memmove(buffer, buffer + end, input->used);
@@ -288,7 +348,7 @@ int ocspd_read_request(struct connection *conn, struct http_request *input, size
 	for (size_t i = previous > 3 ? previous - 3 : 0; i + 4 <= input->used; i++)
 		if (memcmp(input->buffer + i, "\r\n\r\n", 4) == 0)
 			return finish_headers(conn, input, i + 4, limit);
-	return input->used == HTTP_HEADER_LIMIT ? -1 : 0;
+	return input->used == HTTP_HEADER_LIMIT ? HTTP_BAD_REQUEST : 0;
 }
 
 OCSP_REQUEST *ocspd_decode_request(const struct http_request *input, size_t limit)

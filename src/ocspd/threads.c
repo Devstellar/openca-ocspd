@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -175,6 +176,15 @@ static void expire_client(struct client *c)
 static int read_ready(struct pool *pool, struct client *c)
 {
 	int result = ocspd_read_request(&c->conn, &c->input, pool->conf->max_req_size);
+	if (result == HTTP_BAD_REQUEST) {
+		int length = snprintf(c->output.header, sizeof(c->output.header),
+			"HTTP/%s 400 Bad Request\r\nConnection: close\r\n"
+			"Content-Length: 0\r\nCache-Control: no-store\r\n\r\n", pool->conf->http_version);
+		if (length < 0 || (size_t)length >= sizeof(c->output.header)) return -1;
+		c->output.header_length = (size_t)length;
+		c->phase = WRITING;
+		return 0;
+	}
 	if (result > 0) submit(pool, c);
 	if (result < 0)
 		ocspd_log_debug("Incomplete or invalid HTTP request %s", c->conn.client_log);
@@ -195,7 +205,7 @@ static int serve(struct pool *pool, struct client *clients, struct pollfd *fds, 
 			if (c->phase != UNUSED && c->conn.fd >= 0) {
 				int left = ocspd_remaining_ms(&c->conn.deadline, &now);
 				if (!left) {
-					int done = pool->conf->debug && c->phase == WRITING;
+					int done = pool->conf->debug && c->phase == WRITING && c->decoded;
 					expire_client(c);
 					if (done) return 1;
 				} else {
@@ -225,8 +235,9 @@ static int serve(struct pool *pool, struct client *clients, struct pollfd *fds, 
 			if (c->phase == READING) {
 				if (read_ready(pool, c) < 0) release_client(c);
 			} else if (write_ready(c) != 0) {
+				int done = pool->conf->debug && c->decoded;
 				release_client(c);
-				if (pool->conf->debug) return 1;
+				if (done) return 1;
 			}
 		}
 		if (fds[count + 1].revents) {

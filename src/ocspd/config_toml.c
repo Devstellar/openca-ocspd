@@ -46,6 +46,7 @@ static const struct setting server_settings[] = {
 
 static const struct setting response_settings[] = {
 	{"profile", TOML_STRING, 0, 0},
+	{"max_certids", TOML_INT64, 0, 1},
 	{"max_request_bytes", TOML_INT64, 0, 1},
 	{"additional_certid_digest", TOML_STRING, 0, 0},
 	{"signature_digest", TOML_STRING, 0, 0},
@@ -510,6 +511,7 @@ static int apply_settings(OCSPD_CONFIG *conf, toml_datum_t root)
 	if (!conf->listen_host || !conf->listen_port) return 0;
 	if (!load_trusted_proxies(conf, toml_get(server, "trusted_proxies"))) return 0;
 
+	conf->max_certids = integer_setting(response, "max_certids", 16);
 	conf->max_req_size = (size_t)integer_setting(response, "max_request_bytes", OCSPD_DEFAULT_MAX_REQUEST);
 	value = toml_get(response, "profile");
 	conf->rfc9919 = value.type == TOML_UNKNOWN || strcmp(value.u.s, "legacy") != 0;
