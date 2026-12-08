@@ -87,8 +87,7 @@ static CA_LIST_ENTRY *find_issuer(OCSPD_CONFIG *conf, OCSP_CERTID *id)
 }
 
 static int add_status(OCSP_BASICRESP *response, OCSP_CERTID *id, CA_LIST_ENTRY *ca,
-		      ASN1_INTEGER *serial, ASN1_TIME *this_update, const ASN1_TIME *next_update,
-		      int verbose, const char *client_log)
+		      ASN1_INTEGER *serial, ASN1_TIME *this_update, const ASN1_TIME *next_update)
 {
 	X509_REVOKED *entry = NULL;
 	const ASN1_TIME *revoked_at = NULL;
@@ -123,22 +122,35 @@ static int add_status(OCSP_BASICRESP *response, OCSP_CERTID *id, CA_LIST_ENTRY *
 		if (position >= 0 && !OCSP_SINGLERESP_add_ext(single, X509_REVOKED_get_ext(entry, position), -1))
 			return 0;
 	}
-	if (verbose) {
+	return 1;
+}
+
+/* Log from the per-request copies after releasing the published CRL snapshot. */
+static void log_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, const char *client_log)
+{
+	for (int i = 0; i < OCSP_resp_count(basic); i++) {
+		OCSP_CERTID *id = OCSP_onereq_get0_id(OCSP_request_onereq_get0(request, i));
+		ASN1_INTEGER *serial = NULL;
+		if (!OCSP_id_get0_info(NULL, NULL, NULL, &serial, id) || !serial) continue;
+		int status = OCSP_single_get0_status(OCSP_resp_get0(basic, i), NULL, NULL, NULL, NULL);
 		const char *message = status == V_OCSP_CERTSTATUS_GOOD ? "valid certificate status" :
 			status == V_OCSP_CERTSTATUS_REVOKED ? "certificate revoked" : "request for non recognized CA";
+		int length = ASN1_STRING_length(serial);
+		if (length > 20) {
+			ocspd_log(LOG_INFO, "%s [serial omitted, %d bytes] %s", message, length, client_log);
+			continue;
+		}
 		BIGNUM *value = ASN1_INTEGER_to_BN(serial, NULL);
 		char *number = value ? BN_bn2dec(value) : NULL;
-
 		ocspd_log(LOG_INFO, "%s [serial %s] %s", message, number ? number : "?", client_log);
 		OPENSSL_free(number);
 		BN_free(value);
 	}
-	return 1;
 }
 
 static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OCSPD_CONFIG *conf,
 				ASN1_TIME *this_update, ASN1_TIME *next_update,
-				struct response_signer *signer, const char *client_log)
+				struct response_signer *signer, char *diagnostic, size_t capacity)
 {
 	int count = OCSP_request_onereq_count(request);
 
@@ -154,7 +166,7 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 
 		ca = find_issuer(conf, id);
 		if (!ca && conf->rfc9919) {
-			ocspd_log(LOG_INFO, "Request for non recognized CA %s", client_log);
+			snprintf(diagnostic, capacity, "Request for non recognized CA");
 			return OCSP_RESPONSE_STATUS_UNAUTHORIZED;
 		}
 		if (ca) {
@@ -163,14 +175,14 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 			const char *crl_error = ocspd_crl_error(ca->crl);
 
 			if (crl_error) {
-				ocspd_log(LOG_INFO, "Revocation status unavailable [CA: %s, Error: %s] %s",
-					ca->ca_id, crl_error, client_log);
+				snprintf(diagnostic, capacity, "Revocation status unavailable [CA: %s, Error: %s]",
+					 ca->ca_id, crl_error);
 				return conf->rfc9919 ? OCSP_RESPONSE_STATUS_UNAUTHORIZED
 						     : OCSP_RESPONSE_STATUS_TRYLATER;
 			}
 			if (!certificate) return OCSP_RESPONSE_STATUS_INTERNALERROR;
 			if (ocspd_delegated_signer_revoked(ca, certificate)) {
-				ocspd_log(LOG_INFO, "Delegated OCSP signer revoked [CA: %s] %s", ca->ca_id, client_log);
+				snprintf(diagnostic, capacity, "Delegated OCSP signer revoked [CA: %s]", ca->ca_id);
 				return OCSP_RESPONSE_STATUS_UNAUTHORIZED;
 			}
 			if (conf->rfc9919) {
@@ -197,7 +209,7 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 			signer->include_issuer |= ca->add_issuer_cert;
 		}
 
-		if (!add_status(basic, id, ca, serial, this_update, status_next_update, conf->verbose, client_log))
+		if (!add_status(basic, id, ca, serial, this_update, status_next_update))
 			return OCSP_RESPONSE_STATUS_INTERNALERROR;
 	}
 	if (!signer->certificate) {
@@ -208,7 +220,7 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 			CA_LIST_ENTRY *ca = &conf->issuers[i];
 			if (X509_check_issued(ca->ca_cert, signer->certificate) == X509_V_OK &&
 			    ocspd_delegated_signer_revoked(ca, signer->certificate)) {
-				ocspd_log(LOG_INFO, "Default OCSP signer revoked [CA: %s] %s", ca->ca_id, client_log);
+				snprintf(diagnostic, capacity, "Default OCSP signer revoked [CA: %s]", ca->ca_id);
 				return OCSP_RESPONSE_STATUS_UNAUTHORIZED;
 			}
 		}
@@ -283,6 +295,7 @@ static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *co
 					 struct cache_metadata *cache, const struct connection *conn)
 {
 	const char *client_log = conn->client_log;
+	char diagnostic[256] = "";
 	OCSP_BASICRESP *basic;
 	OCSP_RESPONSE *response;
 	ASN1_TIME *this_update;
@@ -291,7 +304,8 @@ static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *co
 	int status = OCSP_RESPONSE_STATUS_INTERNALERROR;
 	time_t now;
 
-	if (!request || OCSP_request_onereq_count(request) <= 0 || !valid_request_nonce(request))
+	int count = request ? OCSP_request_onereq_count(request) : 0;
+	if (count <= 0 || count > conf->max_certids || !valid_request_nonce(request))
 		return OCSP_response_create(OCSP_RESPONSE_STATUS_MALFORMEDREQUEST, NULL);
 
 	basic = OCSP_BASICRESP_new();
@@ -305,10 +319,13 @@ static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *co
 	/* Copy CRL entries into the response while the verified snapshot is locked. */
 	pthread_rwlock_rdlock(&conf->crl_lock);
 	if (ocspd_before_deadline(conn))
-		status = add_request_statuses(basic, request, conf, this_update, next_update, &signer, client_log);
+		status = add_request_statuses(basic, request, conf, this_update, next_update, &signer,
+					      diagnostic, sizeof(diagnostic));
 	else
 		status = OCSP_RESPONSE_STATUS_TRYLATER;
 	pthread_rwlock_unlock(&conf->crl_lock);
+	if (conf->verbose) log_statuses(basic, request, client_log);
+	if (*diagnostic) ocspd_log(LOG_INFO, "%s %s", diagnostic, client_log);
 	if (status != OCSP_RESPONSE_STATUS_SUCCESSFUL)
 		goto done;
 

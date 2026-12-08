@@ -50,6 +50,7 @@ typedef struct {
 	int listenfd;
 	unsigned int max_timeout_secs;
 	size_t max_req_size;
+	int max_certids;
 	int nthreads;
 	int max_connections;
 	int verbose;
@@ -112,7 +113,8 @@ struct http_response {
 	size_t der_length;
 };
 
-/* A read advances one ready socket: -1 invalid/closed, 0 partial, 1 complete. */
+enum { HTTP_BAD_REQUEST = -2 };
+/* A read returns HTTP_BAD_REQUEST, -1 (I/O failure), 0 (partial), or 1 (complete). */
 int ocspd_read_request(struct connection *conn, struct http_request *input, size_t limit);
 OCSP_REQUEST *ocspd_decode_request(const struct http_request *input, size_t limit);
 void ocspd_build_response(const struct connection *conn, OCSP_REQUEST *request,
