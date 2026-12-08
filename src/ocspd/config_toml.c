@@ -411,8 +411,9 @@ static int validate_settings(toml_datum_t root)
 	if (value.type == TOML_STRING && strcmp(value.u.s, "1.0") && strcmp(value.u.s, "1.1"))
 		return diagnostic("server", "http_version", "expected 1.0 or 1.1");
 	value = toml_get(response, "profile");
-	if (value.type == TOML_STRING && strcmp(value.u.s, "rfc9919") != 0)
-		return diagnostic("response", "profile", "expected rfc9919");
+	if (value.type == TOML_STRING && strcmp(value.u.s, "rfc9919") != 0 &&
+	    strcmp(value.u.s, "legacy") != 0)
+		return diagnostic("response", "profile", "expected rfc9919 or legacy");
 
 	value = toml_get(response, "responder_id");
 	if (value.type == TOML_STRING && strcmp(value.u.s, "name") && strcmp(value.u.s, "keyid"))
@@ -488,7 +489,8 @@ static int apply_settings(OCSPD_CONFIG *conf, toml_datum_t root)
 	if (!conf->listen_host || !conf->listen_port) return 0;
 
 	conf->max_req_size = (size_t)integer_setting(response, "max_request_bytes", OCSPD_DEFAULT_MAX_REQUEST);
-	conf->rfc9919 = toml_get(response, "profile").type == TOML_STRING;
+	value = toml_get(response, "profile");
+	conf->rfc9919 = value.type == TOML_UNKNOWN || strcmp(value.u.s, "legacy") != 0;
 	conf->response_validity_seconds = integer_setting(response, "validity_seconds",
 							  conf->rfc9919 ? 300 : 0);
 	conf->add_issuer_cert = boolean_setting(response, "include_issuer_cert", 0);

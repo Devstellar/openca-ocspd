@@ -80,7 +80,7 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def config_text(port, sources):
+def config_text(port, sources, *, legacy=False):
     user = json.dumps(pwd.getpwuid(os.getuid()).pw_name)
     group = json.dumps(grp.getgrgid(os.getgid()).gr_name)
     config = (
@@ -88,6 +88,8 @@ def config_text(port, sources):
         'pid_file="ocspd.pid"\ndefault_signer="ent"\n[response]\nsignature_digest="SHA256"\n'
         '[revocation]\nreload_interval_seconds=0\nvalidity_check_interval_seconds=0\n'
     )
+    if legacy:
+        config = config.replace("[response]", '[response]\nprofile="legacy"')
     for issuer, source in sources.items():
         config += (
             f'[signers.{issuer}]\ncertificate="{issuer}/signer.pem"\n'
@@ -197,9 +199,9 @@ def check_ocsp(binary, directory, source):
     vpn = directory / "vpn"
     candidate = directory / "ocspd.toml"
     local_sources = {"ent": "ent/ca.crl", "vpn": "vpn/ca.crl"}
-    candidate.write_text(config_text(port, local_sources), encoding="utf-8")
+    candidate.write_text(config_text(port, local_sources, legacy=True), encoding="utf-8")
     subprocess.run([binary, "--check-config", candidate], cwd=directory, check=True, timeout=5)
-    candidate.write_text(config_text(port, local_sources | {"vpn": source}), encoding="utf-8")
+    candidate.write_text(config_text(port, local_sources | {"vpn": source}, legacy=True), encoding="utf-8")
 
     url = f"http://127.0.0.1:{port}/"
     with responder(binary, candidate, port) as (proc, log):
@@ -261,9 +263,7 @@ def check_rfc9919(binary, directory):
     ent = directory / "ent"
     vpn = directory / "vpn"
     candidate = directory / "rfc9919.toml"
-    content = config_text(port, {"ent": "ent/ca.crl"}).replace(
-        "[response]", '[response]\nprofile="rfc9919"'
-    )
+    content = config_text(port, {"ent": "ent/ca.crl"})
     for option in ("validity_seconds=0", 'responder_id="name"'):
         invalid = content.replace("[response]", f"[response]\n{option}")
         candidate.write_text(invalid, encoding="utf-8")
@@ -323,7 +323,7 @@ def main():
         check_rfc9919(binary, directory)
 
     print("OCSP GET and POST, both issuers, revocation, expired CRL and reload verified")
-    print("RFC 9919 cache headers, config validation, and unauthorized responses verified")
+    print("Default RFC 9919 cache headers, config validation, and unauthorized responses verified")
 
 
 if __name__ == "__main__":
