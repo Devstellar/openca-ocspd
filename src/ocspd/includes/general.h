@@ -52,6 +52,7 @@ typedef struct {
 	int debug;
 	int testmode;
 	int response_validity_seconds;
+	int rfc9919;
 	const EVP_MD *digest;
 	const EVP_MD *sigDigest;
 	int responder_id_by_key;
@@ -88,8 +89,7 @@ int ocspd_connection_init(struct connection *conn, int fd, unsigned int timeout)
 ssize_t ocspd_connection_read(struct connection *conn, void *data, size_t size);
 int ocspd_connection_write(struct connection *conn, const void *data, size_t size);
 OCSP_REQUEST *ocspd_req_get_socket(struct connection *conn, const OCSPD_CONFIG *conf);
-OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *conf);
-int ocspd_resp_send_socket(struct connection *conn, OCSP_RESPONSE *response, const OCSPD_CONFIG *conf);
+int ocspd_respond(struct connection *conn, OCSP_REQUEST *request, OCSPD_CONFIG *conf);
 
 const char *ocspd_crl_error(const X509_CRL *crl);
 const char *ocspd_validate_crl(X509_CRL *crl, X509 *issuer);

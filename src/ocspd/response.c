@@ -8,9 +8,12 @@
  
 #include "general.h"
 
+#include <inttypes.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <openssl/bn.h>
+#include <openssl/sha.h>
 
 
 struct response_signer {
@@ -163,6 +166,10 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 			return OCSP_RESPONSE_STATUS_MALFORMEDREQUEST;
 
 		ca = find_issuer(conf, id);
+		if (!ca && conf->rfc9919) {
+			ocspd_log(LOG_INFO, "Request for non recognized CA");
+			return OCSP_RESPONSE_STATUS_UNAUTHORIZED;
+		}
 		if (ca) {
 			struct ocspd_signer *token = ca->signer;
 			X509 *certificate = token->certificate;
@@ -171,9 +178,16 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 			if (crl_error) {
 				ocspd_log(LOG_INFO, "Revocation status unavailable [CA: %s, Error: %s]",
 					ca->ca_id, crl_error);
-				return OCSP_RESPONSE_STATUS_TRYLATER;
+				return conf->rfc9919 ? OCSP_RESPONSE_STATUS_UNAUTHORIZED
+						     : OCSP_RESPONSE_STATUS_TRYLATER;
 			}
 			if (!certificate) return OCSP_RESPONSE_STATUS_INTERNALERROR;
+			/* The RFC 9919 profile requires a valid signer certificate. */
+			if (conf->rfc9919 &&
+			    (X509_cmp_current_time(X509_get0_notBefore(certificate)) >= 0 ||
+			     X509_cmp_current_time(X509_get0_notAfter(certificate)) <= 0))
+				return OCSP_RESPONSE_STATUS_UNAUTHORIZED;
+
 			/* A single BasicOCSPResponse has one signature. */
 			if (signer->certificate && X509_cmp(signer->certificate, certificate) != 0)
 				return OCSP_RESPONSE_STATUS_UNAUTHORIZED;
@@ -189,7 +203,42 @@ static int add_request_statuses(OCSP_BASICRESP *basic, OCSP_REQUEST *request, OC
 	return OCSP_RESPONSE_STATUS_SUCCESSFUL;
 }
 
-OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *conf)
+struct cache_metadata {
+	char date[32];
+	char last_modified[32];
+	char expires[32];
+	int64_t max_age;
+};
+
+static int format_asn1_http_date(char *output, size_t size, const ASN1_TIME *time)
+{
+	struct tm utc;
+
+	return time && ASN1_TIME_to_tm(time, &utc) &&
+		strftime(output, size, "%a, %d %b %Y %H:%M:%S GMT", &utc) != 0;
+}
+
+static int read_cache_metadata(struct cache_metadata *cache,
+			       const OCSP_BASICRESP *basic, const ASN1_TIME *next_update)
+{
+	ASN1_TIME *date = ASN1_TIME_set(NULL, time(NULL));
+	int days, seconds;
+	int valid = format_asn1_http_date(cache->date, sizeof(cache->date), date) &&
+		format_asn1_http_date(cache->last_modified, sizeof(cache->last_modified),
+				      OCSP_resp_get0_produced_at(basic)) &&
+		format_asn1_http_date(cache->expires, sizeof(cache->expires), next_update) &&
+		ASN1_TIME_diff(&days, &seconds, date, next_update);
+
+	ASN1_TIME_free(date);
+	if (!valid || days < 0 || seconds < 0) return 0;
+	/* Give clients a chance to refresh before the signed expiry. */
+	int64_t remaining = (int64_t)days * 86400 + seconds;
+	cache->max_age = remaining > 0 ? remaining - 1 : 0;
+	return 1;
+}
+
+static OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *conf,
+					 struct cache_metadata *cache)
 {
 	OCSP_BASICRESP *basic;
 	OCSP_RESPONSE *response;
@@ -222,6 +271,9 @@ OCSP_RESPONSE *make_ocsp_response(OCSP_REQUEST *request, OCSPD_CONFIG *conf)
 	if (!OCSP_copy_nonce(basic, request) || !sign_response(basic, conf, &signer)) {
 		ocspd_log_err("Cannot sign OCSP response or copy its nonce");
 		status = OCSP_RESPONSE_STATUS_INTERNALERROR;
+	} else if (conf->rfc9919 && !read_cache_metadata(cache, basic, next_update)) {
+		ocspd_log_err("Cannot derive HTTP cache metadata from the OCSP response");
+		status = OCSP_RESPONSE_STATUS_INTERNALERROR;
 	}
 
 done:
@@ -241,25 +293,67 @@ static void http_date(char date[32], time_t seconds)
 		strftime(date, 32, "%a, %d %b %Y %H:%M:%S GMT", &utc);
 }
 
-int ocspd_resp_send_socket(struct connection *conn, OCSP_RESPONSE *response, const OCSPD_CONFIG *conf)
+static int format_rfc9919_cache_headers(char *output, size_t size, const struct cache_metadata *cache,
+					const unsigned char *der, size_t length)
 {
+	const char hex[] = "0123456789abcdef";
+	unsigned char hash[SHA256_DIGEST_LENGTH];
+	char etag[SHA256_DIGEST_LENGTH * 2 + 1];
+	unsigned int hash_length;
+	int written;
+
+	if (!EVP_Digest(der, length, hash, &hash_length, EVP_sha256(), NULL) ||
+	    hash_length != sizeof(hash))
+		return 0;
+	for (size_t i = 0; i < sizeof(hash); i++) {
+		etag[2 * i] = hex[hash[i] >> 4];
+		etag[2 * i + 1] = hex[hash[i] & 15];
+	}
+	etag[sizeof(etag) - 1] = '\0';
+
+	written = snprintf(output, size,
+			   "Last-Modified: %s\r\n"
+			   "ETag: \"%s\"\r\n"
+			   "Expires: %s\r\n"
+			   "Cache-Control: max-age=%" PRId64 ", public, no-transform, must-revalidate\r\n",
+			   cache->last_modified, etag, cache->expires, cache->max_age);
+	return written > 0 && (size_t)written < size;
+}
+
+int ocspd_respond(struct connection *conn, OCSP_REQUEST *request, OCSPD_CONFIG *conf)
+{
+	struct cache_metadata cache = {0};
+	OCSP_RESPONSE *response = make_ocsp_response(request, conf, &cache);
 	unsigned char *der = NULL;
-	char header[512], date[32], expires[32] = "";
+	char header[512], date[32], expires[32], cache_headers[256];
 	int success, length, header_length;
 	int result = 0;
-	time_t now;
 
+	if (!response) return 0;
+	success = OCSP_response_status(response) == OCSP_RESPONSE_STATUS_SUCCESSFUL;
 	length = i2d_OCSP_RESPONSE(response, &der);
+	OCSP_RESPONSE_free(response);
 	if (length <= 0) {
 		ocspd_log_err("Cannot encode OCSP response");
-		OPENSSL_free(der);
-		return 0;
+		goto done;
 	}
 
-	success = OCSP_response_status(response) == OCSP_RESPONSE_STATUS_SUCCESSFUL;
-	now = time(NULL);
-	http_date(date, now);
-	if (success) http_date(expires, now + conf->response_validity_seconds);
+	if (success && conf->rfc9919) {
+		if (!format_rfc9919_cache_headers(cache_headers, sizeof(cache_headers),
+						  &cache, der, (size_t)length))
+			goto done;
+		memcpy(date, cache.date, sizeof(date));
+	} else {
+		time_t now = time(NULL);
+		http_date(date, now);
+		if (success) {
+			http_date(expires, now + conf->response_validity_seconds);
+			snprintf(cache_headers, sizeof(cache_headers), "%s%s%s",
+				 *expires ? "Expires: " : "", expires, *expires ? "\r\n" : "");
+		} else {
+			strcpy(cache_headers, "Cache-Control: no-store\r\n");
+		}
+	}
 
 	header_length = snprintf(header, sizeof(header),
 		"HTTP/%s 200 OK\r\n"
@@ -267,10 +361,9 @@ int ocspd_resp_send_socket(struct connection *conn, OCSP_RESPONSE *response, con
 		"Content-Transfer-Encoding: Binary\r\n"
 		"Connection: close\r\n"
 		"Content-Length: %d\r\n"
-		"%s%s%s%s%s%s%s\r\n",
-		conf->http_version, length, success ? "" : "Cache-Control: no-store\r\n",
-		*date ? "Date: " : "", date, *date ? "\r\n" : "",
-		*expires ? "Expires: " : "", expires, *expires ? "\r\n" : "");
+		"%s%s%s%s\r\n",
+		conf->http_version, length, *date ? "Date: " : "", date, *date ? "\r\n" : "",
+		cache_headers);
 
 	if (header_length > 0 && (size_t)header_length < sizeof(header) &&
 	    ocspd_connection_write(conn, header, (size_t)header_length) &&
@@ -278,6 +371,7 @@ int ocspd_resp_send_socket(struct connection *conn, OCSP_RESPONSE *response, con
 		result = 1;
 	ocspd_log_debug("OCSP Response Bytes = %d, HTTP Header Bytes = %d", length, header_length);
 
+done:
 	OPENSSL_free(der);
 	return result;
 }

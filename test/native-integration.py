@@ -3,8 +3,10 @@
 import base64
 import contextlib
 import datetime
+import email.utils
 import functools
 import grp
+import hashlib
 import http.server
 import json
 import os
@@ -78,7 +80,7 @@ class QuietHandler(http.server.SimpleHTTPRequestHandler):
         pass
 
 
-def config_text(port, sources):
+def config_text(port, sources, *, legacy=False):
     user = json.dumps(pwd.getpwuid(os.getuid()).pw_name)
     group = json.dumps(grp.getgrgid(os.getgid()).gr_name)
     config = (
@@ -86,6 +88,8 @@ def config_text(port, sources):
         'pid_file="ocspd.pid"\ndefault_signer="ent"\n[response]\nsignature_digest="SHA256"\n'
         '[revocation]\nreload_interval_seconds=0\nvalidity_check_interval_seconds=0\n'
     )
+    if legacy:
+        config = config.replace("[response]", '[response]\nprofile="legacy"')
     for issuer, source in sources.items():
         config += (
             f'[signers.{issuer}]\ncertificate="{issuer}/signer.pem"\n'
@@ -134,14 +138,23 @@ def check_response(output, status):
         raise RuntimeError(output)
 
 
-def check_get(directory, url):
+def get_response(directory, url):
     args = ocsp_args("sha256")
     openssl(directory, *args, "-no_nonce", "-reqout", "request.der")
     payload = urllib.parse.quote(base64.b64encode((directory / "request.der").read_bytes()), safe="")
     with urllib.request.urlopen(url + payload, timeout=5) as response:
         if response.headers.get_content_type() != "application/ocsp-response":
             raise RuntimeError("Unexpected content type")
-        (directory / "response.der").write_bytes(response.read())
+        body = response.read()
+        if int(response.headers["Content-Length"]) != len(body):
+            raise RuntimeError("Unexpected response length")
+        (directory / "response.der").write_bytes(body)
+        return response.headers, body
+
+
+def check_get(directory, url):
+    get_response(directory, url)
+    args = ocsp_args("sha256")
     check_response(openssl(directory, *args, "-no_nonce", "-respin", "response.der"), "good")
 
 
@@ -167,6 +180,16 @@ def reload_crl(proc, log, message):
     raise RuntimeError(log.read_text(encoding="utf-8"))
 
 
+def expired_crl(directory):
+    now = datetime.datetime.now(datetime.timezone.utc)
+    last_update = (now - datetime.timedelta(days=2)).strftime("%Y%m%d%H%M%SZ")
+    next_update = (now - datetime.timedelta(days=1)).strftime("%Y%m%d%H%M%SZ")
+    openssl(
+        directory, "ca", "-config", "ca.cnf", "-gencrl", "-out", "expired.crl",
+        "-crl_lastupdate", last_update, "-crl_nextupdate", next_update,
+    )
+
+
 def check_ocsp(binary, directory, source):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
@@ -176,9 +199,9 @@ def check_ocsp(binary, directory, source):
     vpn = directory / "vpn"
     candidate = directory / "ocspd.toml"
     local_sources = {"ent": "ent/ca.crl", "vpn": "vpn/ca.crl"}
-    candidate.write_text(config_text(port, local_sources), encoding="utf-8")
+    candidate.write_text(config_text(port, local_sources, legacy=True), encoding="utf-8")
     subprocess.run([binary, "--check-config", candidate], cwd=directory, check=True, timeout=5)
-    candidate.write_text(config_text(port, local_sources | {"vpn": source}), encoding="utf-8")
+    candidate.write_text(config_text(port, local_sources | {"vpn": source}, legacy=True), encoding="utf-8")
 
     url = f"http://127.0.0.1:{port}/"
     with responder(binary, candidate, port) as (proc, log):
@@ -187,13 +210,7 @@ def check_ocsp(binary, directory, source):
             for digest in ("sha1", "sha256", "sha384", "sha512"):
                 check_response(openssl(issuer, *ocsp_args(digest), "-url", url), "good")
 
-        now = datetime.datetime.now(datetime.timezone.utc)
-        last_update = (now - datetime.timedelta(days=2)).strftime("%Y%m%d%H%M%SZ")
-        next_update = (now - datetime.timedelta(days=1)).strftime("%Y%m%d%H%M%SZ")
-        openssl(
-            vpn, "ca", "-config", "ca.cnf", "-gencrl", "-out", "expired.crl",
-            "-crl_lastupdate", last_update, "-crl_nextupdate", next_update,
-        )
+        expired_crl(vpn)
         install_crl(vpn, "expired.crl")
         reload_crl(proc, log, "CRL rejected [CA: vpn, Error: CRL expired]")
         check_response(openssl(vpn, *ocsp_args("sha512"), "-url", url), "good")
@@ -218,6 +235,75 @@ def check_ocsp(binary, directory, source):
         check_response(openssl(vpn, *ocsp_args("sha512"), "-url", url), "revoked")
 
 
+def parsed_ocsp_time(output, label):
+    for line in output.splitlines():
+        if line.strip().startswith(label + ":"):
+            stamp = line.split(":", 1)[1].strip()
+            return datetime.datetime.strptime(stamp, "%b %d %H:%M:%S %Y GMT").replace(
+                tzinfo=datetime.timezone.utc
+            )
+    raise RuntimeError(output)
+
+
+def check_nonauthoritative(directory, url):
+    headers, _ = get_response(directory, url)
+    result = run_openssl(directory, "ocsp", "-respin", "response.der")
+    output = result.stdout + result.stderr
+    if not result.returncode or "unauthorized" not in output.lower():
+        raise RuntimeError(output)
+    if headers.get("Cache-Control") != "no-store" or "ETag" in headers or "Expires" in headers:
+        raise RuntimeError(headers)
+
+
+def check_rfc9919(binary, directory):
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+
+    ent = directory / "ent"
+    vpn = directory / "vpn"
+    candidate = directory / "rfc9919.toml"
+    content = config_text(port, {"ent": "ent/ca.crl"})
+    for option in ("validity_seconds=0", 'responder_id="name"'):
+        invalid = content.replace("[response]", f"[response]\n{option}")
+        candidate.write_text(invalid, encoding="utf-8")
+        result = subprocess.run(
+            [binary, "--check-config", candidate], cwd=directory, capture_output=True, text=True, timeout=5
+        )
+        if not result.returncode or "rfc9919 requires" not in result.stderr:
+            raise RuntimeError(result.stdout + result.stderr)
+    candidate.write_text(content, encoding="utf-8")
+    subprocess.run([binary, "--check-config", candidate], cwd=directory, check=True, timeout=5)
+
+    url = f"http://127.0.0.1:{port}/"
+    with responder(binary, candidate, port):
+        headers, body = get_response(ent, url)
+        output = openssl(ent, *ocsp_args("sha256"), "-no_nonce", "-respin", "response.der", "-resp_text")
+        check_response(output, "good")
+        produced = parsed_ocsp_time(output, "Produced At")
+        next_update = parsed_ocsp_time(output, "Next Update")
+        if email.utils.parsedate_to_datetime(headers["Last-Modified"]) != produced:
+            raise RuntimeError(headers)
+        if email.utils.parsedate_to_datetime(headers["Expires"]) != next_update:
+            raise RuntimeError(headers)
+        if headers["ETag"] != '"' + hashlib.sha256(body).hexdigest() + '"':
+            raise RuntimeError(headers)
+        cache = headers["Cache-Control"].split(", ")
+        ttl = (next_update - email.utils.parsedate_to_datetime(headers["Date"])).total_seconds()
+        if cache[1:] != ["public", "no-transform", "must-revalidate"] or not cache[0].startswith("max-age="):
+            raise RuntimeError(headers)
+        if not 0 <= int(cache[0].split("=")[1]) < ttl:
+            raise RuntimeError(headers)
+
+        check_response(openssl(ent, *ocsp_args("sha512"), "-url", url), "good")
+        check_nonauthoritative(vpn, url)
+
+    expired_crl(ent)
+    install_crl(ent, "expired.crl")
+    with responder(binary, candidate, port):
+        check_nonauthoritative(ent, url)
+
+
 def main():
     binary = pathlib.Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as path:
@@ -234,8 +320,10 @@ def main():
             finally:
                 server.shutdown()
                 thread.join()
+        check_rfc9919(binary, directory)
 
     print("OCSP GET and POST, both issuers, revocation, expired CRL and reload verified")
+    print("Default RFC 9919 cache headers, config validation, and unauthorized responses verified")
 
 
 if __name__ == "__main__":

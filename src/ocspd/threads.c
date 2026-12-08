@@ -18,7 +18,6 @@ static void *serve(void *arg)
 		struct connection conn;
 		int fd = accept(conf->listenfd, NULL, NULL);
 		OCSP_REQUEST *request;
-		OCSP_RESPONSE *response;
 
 		if (fd < 0) {
 			if (errno == EINTR || errno == ECONNABORTED) continue;
@@ -30,11 +29,7 @@ static void *serve(void *arg)
 		request = ocspd_connection_init(&conn, fd, conf->max_timeout_secs)
 			? ocspd_req_get_socket(&conn, conf) : NULL;
 		if (request) {
-			response = make_ocsp_response(request, conf);
-			if (response) {
-				ocspd_resp_send_socket(&conn, response, conf);
-				OCSP_RESPONSE_free(response);
-			}
+			ocspd_respond(&conn, request, conf);
 			OCSP_REQUEST_free(request);
 			close(fd);
 			if (conf->debug) return NULL;
